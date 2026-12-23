@@ -25,6 +25,7 @@ import {
   isInitialized,
   readContract,
   readNativeXlmBalance,
+  readTokenBalance,
   readPolicy,
   readStatus,
   readWindow,
@@ -48,6 +49,7 @@ import {
   guardEvent,
   guardStatusScVal,
   initializedFlag,
+  i128,
   persistentDataEntry,
   sacBalanceEntry,
   simSuccess,
@@ -119,8 +121,28 @@ describe("readContract / readStatus / readPolicy", () => {
     assert.match(!limited.ok ? limited.error : "", /429/);
 
     // …and the next poll, once the limiter lets go, succeeds.
-    mock.onSimulate({ fn: "status" }, simSuccess(xdr.ScVal.scvBool(true)));
-    assert.deepEqual(await readStatus(server, MOCK_GUARD), { ok: true, value: true });
+    mock.onSimulate(
+      { fn: "status" },
+      simSuccess(
+        guardStatusScVal({
+          admin_frozen: false,
+          has_policy: true,
+          heartbeat_expired: false,
+          last_heartbeat: 1_789_481_712,
+          now: 1_789_481_732,
+        }),
+      ),
+    );
+    assert.deepEqual(await readStatus(server, MOCK_GUARD), {
+      ok: true,
+      value: {
+        admin_frozen: false,
+        has_policy: true,
+        heartbeat_expired: false,
+        last_heartbeat: 1_789_481_712n,
+        now: 1_789_481_732n,
+      },
+    });
   });
 
   test("reads are simulated from the fallback source and carry pre-encoded args", async () => {
@@ -370,6 +392,25 @@ describe("readNativeXlmBalance — the freeze-challenge balance source (issue #1
     const result = await readNativeXlmBalance(server, MOCK_GUARD);
     assert.equal(result.ok, false, "a transport failure must never read as a balance");
     assert.match(!result.ok ? result.error : "", /429/);
+  });
+});
+
+describe("readTokenBalance — live token cap comparison reads", () => {
+  const TOKEN = Asset.native().contractId(MOCK_PASSPHRASE);
+
+  test("reads the token SAC balance for the selected guard", async () => {
+    mock.onSimulate({ contractId: TOKEN, fn: "balance" }, simSuccess(i128(25_000_000n)));
+    assert.deepEqual(await readTokenBalance(server, TOKEN, MOCK_GUARD), {
+      ok: true,
+      value: 25_000_000n,
+    });
+  });
+
+  test("preserves a contract/RPC failure instead of reporting a zero balance", async () => {
+    mock.onSimulate({ contractId: TOKEN, fn: "balance" }, contractTrap(4));
+    const result = await readTokenBalance(server, TOKEN, MOCK_GUARD);
+    assert.equal(result.ok, false);
+    assert.match(!result.ok ? result.error : "", /Error\(Contract, #4\)/);
   });
 });
 

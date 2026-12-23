@@ -1,4 +1,13 @@
-import { withBackoff, RetryableError } from "./retry.ts";
+import {
+  withBackoff,
+  RetryableError,
+  AmbiguousSubmissionError,
+  WalletCancellationError,
+  isWalletCancellation,
+} from "./retry.ts";
+// The classifier's definition moved to retry.ts, but the panels read it off the
+// write path, which is where the rest of the wallet vocabulary lives.
+export { isWalletCancellation } from "./retry.ts";
 /**
  * The write path: a contract call authorized by the operator's own wallet.
  *
@@ -33,8 +42,15 @@ import { POLLING } from "./polling.ts";
 import { guardStorageLedgerKeys, ledgerKeyId } from "./scval.ts";
 import { stringifyError } from "./chain.ts";
 import { announce } from "./useAnnounce.ts";
+import { beginTxProgress, outcomeOf, type TxRun } from "./txProgress.ts";
 import { recordTx } from "./txHistory.ts";
 import { hardwareGuide } from "./hardwareGuide.ts";
+import {
+  checkPresignAuthorization,
+  contextFromTransaction,
+  type AuthorizationCheck,
+  type AuthorizationContext,
+} from "./authorizationSummary.ts";
 import {
   PHASE_LABEL,
   interruptionFromSignerFailure,
@@ -75,6 +91,20 @@ export interface WalletSigner {
    * account it was built for (issue #340).
    */
   currentAddress?: () => Promise<string | null>;
+  /**
+   * The network passphrase this signer was built for, when it knows one.
+   *
+   * Browser signers set it so a write boundary can prove the wallet is still on
+   * the reviewed network; a headless keypair signer omits it and the check is
+   * skipped, because nothing can move underneath it (issue #519).
+   */
+  networkPassphrase?: string;
+  /**
+   * Read the wallet's *live* network passphrase, or null when the provider is
+   * gone. An empty string means the provider answered without a network, which
+   * the boundary treats as a mismatch rather than as agreement.
+   */
+  currentNetwork?: () => Promise<string | null>;
 }
 
 export type InvokeResult =
@@ -123,6 +153,27 @@ export type InvokeResult =
       diagnosticEvents: unknown[];
     }
   | {
+      /**
+       * The transaction was built, signed and handed to the network, and this
+       * console never learned what became of it: the broadcast threw, or the
+       * inclusion poll ran out of attempts while the ledger stayed silent.
+       *
+       * It is its own outcome rather than a `failed` because "failed" claims the
+       * network rejected it, and a lost answer supports no such claim — the
+       * freeze may have landed. And rather than a `refused` because something was
+       * broadcast, so the operator has a hash to go and check. Nothing here
+       * retries it: the only safe next step is a read, which is what the panels
+       * that re-read `status()` do.
+       */
+      kind: "ambiguous";
+      /** The hash of the signed envelope, computed locally from what was sent. */
+      hash: string;
+      detail: string;
+      /** Total fee paid, in stroops (inclusion fee + resource fee). */
+      feeStroops?: string;
+      diagnosticEvents: unknown[];
+    }
+  | {
       /** An unsigned transaction XDR was successfully exported for external tools. */
       kind: "exported";
       xdr: string;
@@ -162,7 +213,62 @@ export interface InvokeRequest {
   maxFeeCap?: bigint;
   minTimeOffset?: number;
   maxTimeOffset?: number;
+  /**
+   * What the operator was shown and confirmed before this write, in the four
+   * facts that identify it (issue #343).
+   *
+   * Required rather than optional on purpose: a caller has to state where the
+   * summary came from, and the pipeline re-derives the same four facts from the
+   * transaction it is about to simulate and refuses before raising any prompt
+   * when they disagree. A panel passes the context it rendered and acknowledged;
+   * `null` says plainly that no summary exists — a caller that has no admin
+   * address to show has no authorization to confirm, and `null` is refused rather
+   * than quietly allowed.
+   */
+  authorization: AuthorizationContext | null;
 }
+
+/**
+ * The authorization summary for a write, read back out of a built transaction.
+ *
+ * This is the same builder, the same encoding and the same reader the pipeline
+ * uses, so the four facts a panel prints are the four facts the envelope carries.
+ * The sequence number is a placeholder and the transaction is never signed or
+ * submitted: a preview exists to be read, and only `runInvocation`'s own probe
+ * becomes a simulation. A caller with an unusable admin address gets `null`
+ * rather than an exception — an empty address means no wallet is connected, which
+ * is a summary the panel must show as missing, not a crash.
+ */
+export function previewAuthorizationSummary(params: {
+  contract: string;
+  fn: string;
+  admin: string;
+  passphrase?: string;
+  guardForFootprint?: string | null;
+}): AuthorizationContext | null {
+  const passphrase = params.passphrase ?? NETWORK.passphrase;
+  try {
+    const transaction = buildInitialEnvelope({
+      source: new Account(params.admin, PREVIEW_SEQUENCE),
+      operation: Operation.invokeContractFunction({
+        contract: params.contract,
+        function: params.fn,
+        args: [],
+      }),
+      passphrase,
+      guard: params.guardForFootprint ?? null,
+    });
+    return contextFromTransaction(transaction, passphrase);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The sequence number a preview is built on. Any valid one works — the number is
+ * not part of the authorization, and the preview never reaches a network.
+ */
+const PREVIEW_SEQUENCE = "1";
 
 /**
  * Build the initial (footprint-declaring) envelope for a probe or enforce pass.
@@ -420,6 +526,12 @@ export function diagnosticEventsOf(response: unknown): unknown[] {
  *
  * A `NOT_FOUND` immediately after `sendTransaction` is normal — the transaction
  * is in flight — so this polls rather than treating the first miss as failure.
+ *
+ * Giving up is *not* a failure, and this says so by throwing
+ * `AmbiguousSubmissionError` rather than returning a rejected outcome: every
+ * individual lookup is a read that may be retried, but the transaction they were
+ * looking for was already broadcast, so silence means the answer is unknown —
+ * never that the network said no.
  */
 async function pollForInclusion(
   server: rpc.Server,
@@ -456,14 +568,10 @@ async function pollForInclusion(
         }
         throw new RetryableError("TRY_AGAIN_LATER");
       },
-      { baseDelayMs: intervalMs, maxRetries: attempts },
+      { baseDelayMs: intervalMs, maxRetries: attempts, safety: "idempotent-read" },
     );
-  } catch (e) {
-    return {
-      ok: false,
-      detail: `transaction timed out after ${attempts} attempts`,
-      diagnosticEvents: [],
-    };
+  } catch {
+    throw new AmbiguousSubmissionError(`transaction timed out after ${attempts} attempts`, hash);
   }
 }
 
@@ -511,18 +619,25 @@ function interruptedResult(interruption: WriteInterruption): InvokeResult {
 export async function writeBoundary(
   signer: WalletSigner,
   phase: WritePhase,
+  options: { announceInterruption?: boolean } = {},
 ): Promise<InvokeResult | null> {
   try {
     await revalidateWallet({
       boundAddress: signer.address,
       phase,
       readAddress: signer.currentAddress,
+      ...(signer.networkPassphrase === undefined ? {} : { boundNetwork: signer.networkPassphrase }),
+      ...(signer.currentNetwork === undefined ? {} : { readNetwork: signer.currentNetwork }),
     });
     return null;
   } catch (error) {
     const interruption = interruptionFromSignerFailure(error, phase);
     if (!interruption) throw error;
-    announce(`Wallet interrupted during ${PHASE_LABEL[phase]} — nothing was resubmitted`);
+    // Contract calls report the interruption as their final outcome in the
+    // transaction status region (issue #539), so they opt out of this one.
+    if (options.announceInterruption !== false) {
+      announce(`Wallet interrupted during ${PHASE_LABEL[phase]} — nothing was resubmitted`);
+    }
     return interruptedResult(interruption.interruption);
   }
 }
@@ -531,7 +646,7 @@ export async function writeBoundary(
  * Run a wallet-authorized contract call, submitting only on a passing enforced
  * simulation.
  */
-async function runInvocation(request: InvokeRequest): Promise<InvokeResult> {
+async function runInvocation(request: InvokeRequest, progress: TxRun): Promise<InvokeResult> {
   setPendingWrite("discovery");
   const passphrase = request.passphrase ?? NETWORK.passphrase;
   const { server, signer } = request;
@@ -556,16 +671,35 @@ async function runInvocation(request: InvokeRequest): Promise<InvokeResult> {
   const sequence = account.sequenceNumber();
   const freshAccount = () => new Account(signer.address, sequence);
 
-  // "Please approve…" is one milestone per submission, not one per signature:
-  // Freighter can prompt twice (auth entry, then envelope), and a screen
-  // reader hearing the same instruction twice would be exactly the spam the
-  // announcer exists to prevent.
-  let walletPrompted = false;
+  // "Waiting for wallet approval" is one stage per submission, not one per
+  // signature: Freighter can prompt twice (auth entry, then envelope), and the
+  // progress tracker only ever moves forward, so the second prompt is silent.
   const promptWallet = (): void => {
-    if (walletPrompted) return;
-    walletPrompted = true;
-    announce("Please approve transaction in Freighter");
+    progress.stage("signing");
   };
+  // Interruptions are reported once, as the run's outcome, not again here.
+  const boundary = (phase: WritePhase) =>
+    writeBoundary(signer, phase, { announceInterruption: false });
+
+  /**
+   * Ask the wallet for one signature, and keep a refusal a refusal.
+   *
+   * Each provider words a dismissal differently and reports it differently, so
+   * the failure is classified here, at the only place that knows a wallet was
+   * involved, and re-raised as the typed cancellation the rest of the pipeline
+   * reads. The message travels untouched — every panel's error line still quotes
+   * what the wallet said — but it travels in a category that no retry policy can
+   * pick up, so "the operator pressed cancel" can never come back as "send the
+   * same freeze again" (issue #344).
+   */
+  async function signWithWallet<T>(sign: () => Promise<T>): Promise<T> {
+    try {
+      return await sign();
+    } catch (error) {
+      if (isWalletCancellation(error)) throw new WalletCancellationError(stringifyError(error));
+      throw error;
+    }
+  }
 
   const plainOperation = Operation.invokeContractFunction({
     contract: request.contract,
@@ -580,7 +714,29 @@ async function runInvocation(request: InvokeRequest): Promise<InvokeResult> {
     passphrase,
     guard: request.guardForFootprint ?? null,
   });
-  announce("Transaction simulation started");
+
+  // ── Step 0: the confirmed authorization, checked against this transaction ─
+  //
+  // The check reads the probe that was just built, before the first RPC call and
+  // long before the first signature request, so a summary that is missing or no
+  // longer true costs nothing and raises no popup (issue #343). The transaction
+  // is the authority: what a panel printed is honoured only while the envelope
+  // says the same thing, which is what turns "the guard changed underneath the
+  // dialog" from a wrong signature into a refusal.
+  const authorization: AuthorizationCheck = checkPresignAuthorization({
+    derived: contextFromTransaction(probe, passphrase),
+    confirmed: request.authorization,
+  });
+  if (!authorization.ok) {
+    return {
+      kind: "refused",
+      stage: "discovery",
+      detail: authorization.detail,
+      diagnosticEvents: [],
+    };
+  }
+
+  progress.stage("simulating");
   const discovery = await server.simulateTransaction(probe);
   if (rpc.Api.isSimulationError(discovery)) {
     // Recording mode: this pass records what the call *needs*, so a failure here
@@ -643,21 +799,19 @@ async function runInvocation(request: InvokeRequest): Promise<InvokeResult> {
     // re-derive, including the credential kind and the entry's expiration ledger.
     // Before asking for it, the live account is re-read: a wallet that switched
     // administrators since the simulation must not sign this review (issue #340).
-    const beforeAuth = await writeBoundary(signer, "authorization");
+    const beforeAuth = await boundary("authorization");
     if (beforeAuth) return beforeAuth;
     setPendingWrite("authorization");
     promptWallet();
     let signedEntryXdr: string;
     try {
-      signedEntryXdr = await signer.signAuthEntry(entry.toXDR("base64"));
+      signedEntryXdr = await signWithWallet(() => signer.signAuthEntry(entry.toXDR("base64")));
     } catch (error) {
       const interruption = interruptionFromSignerFailure(error, "authorization");
       if (interruption) {
-        announce("Wallet interrupted during authorization signing — nothing was resubmitted");
         return interruptedResult(interruption.interruption);
       }
       if (isWalletRefusal(error)) {
-        announce("Transaction refused — nothing was broadcast");
         return {
           kind: "refused",
           stage: "wallet",
@@ -703,7 +857,10 @@ async function runInvocation(request: InvokeRequest): Promise<InvokeResult> {
       }
       return sim;
     },
-    { baseDelayMs: 500, maxRetries: 3 },
+    // A preflight simulation is a question, not a write: it costs nothing until
+    // it is signed and submitted, so a throttled or timed-out one is the exact
+    // case bounded backoff exists for.
+    { baseDelayMs: 500, maxRetries: 3, safety: "idempotent-read" },
   );
   if (rpc.Api.isSimulationError(enforced)) {
     return {
@@ -749,21 +906,21 @@ async function runInvocation(request: InvokeRequest): Promise<InvokeResult> {
   // signatures and the envelope signature: the envelope is what commits the
   // source account, so signing it for a different administrator is precisely
   // the silent source switch this check exists to prevent.
-  const beforeEnvelope = await writeBoundary(signer, "envelope");
+  const beforeEnvelope = await boundary("envelope");
   if (beforeEnvelope) return beforeEnvelope;
   setPendingWrite("envelope");
   promptWallet();
   let signedEnvelope: string;
   try {
-    signedEnvelope = await signer.signTransaction(assembled.transaction.toXDR());
+    signedEnvelope = await signWithWallet(() =>
+      signer.signTransaction(assembled.transaction.toXDR()),
+    );
   } catch (error) {
     const interruption = interruptionFromSignerFailure(error, "envelope");
     if (interruption) {
-      announce("Wallet interrupted during transaction signing — nothing was resubmitted");
       return interruptedResult(interruption.interruption);
     }
     if (isWalletRefusal(error)) {
-      announce("Transaction refused — nothing was broadcast");
       return {
         kind: "refused",
         stage: "wallet",
@@ -791,22 +948,33 @@ async function runInvocation(request: InvokeRequest): Promise<InvokeResult> {
   // The envelope's fee field carries inclusion fee + resource fee — exactly
   // what the network will charge for this transaction.
   const feeStroops = transaction.fee;
+  // The hash is derived from the signed envelope locally, so the one fact the
+  // operator needs after an unanswered broadcast — what to look up on the
+  // explorer — is known even when the network never replied.
+  const envelopeHash = Buffer.from(transaction.hash()).toString("hex");
 
   // Broadcast is the last boundary: a provider that vanished here may have
   // been the only witness to a submission, so the outcome is reported as
   // "verify before retrying" rather than as a failure (issue #341).
-  const beforeSend = await writeBoundary(signer, "submission");
+  const beforeSend = await boundary("submission");
   if (beforeSend) return beforeSend;
 
   setPendingWrite("submission");
   let sent: rpc.Api.SendTransactionResponse;
   try {
+    // A broadcast is attempted exactly once. The request has left this browser by
+    // the time this await can throw, so a timeout says nothing about whether the
+    // transaction landed; a second send would not retry the first, it would put a
+    // second, identical write on the network (issue #344).
     sent = await server.sendTransaction(transaction);
   } catch (error) {
     return {
-      kind: "refused",
-      stage: "submission",
-      detail: `the network refused the transaction: ${stringifyError(error)}`,
+      kind: "ambiguous",
+      hash: envelopeHash,
+      detail:
+        `the broadcast did not answer, so it is not known whether the network took ` +
+        `this transaction: ${stringifyError(error)}`,
+      feeStroops,
       diagnosticEvents: [],
     };
   }
@@ -836,14 +1004,33 @@ async function runInvocation(request: InvokeRequest): Promise<InvokeResult> {
     };
   }
 
-  announce(`Transaction ${request.fn} submitted to network for guard ${request.contract}`);
+  progress.stage("submitting");
 
-  const included = await pollForInclusion(
-    server,
-    sent.hash,
-    request.pollAttempts ?? POLLING.txInclusionAttempts,
-    request.pollIntervalMs ?? POLLING.txInclusionMs,
-  );
+  let included:
+    | { ok: true; status: string; ledger: number | null; events: unknown }
+    | { ok: false; detail: string; diagnosticEvents: unknown[] };
+  try {
+    included = await pollForInclusion(
+      server,
+      sent.hash,
+      request.pollAttempts ?? POLLING.txInclusionAttempts,
+      request.pollIntervalMs ?? POLLING.txInclusionMs,
+    );
+  } catch (error) {
+    // The lookups were reads and were retried as such; what ran out was the
+    // *answer about the write*, which no retry can manufacture. Reported as the
+    // unknown it is, with the hash the operator can go and check.
+    if (error instanceof AmbiguousSubmissionError) {
+      return {
+        kind: "ambiguous",
+        hash: error.hash ?? sent.hash,
+        detail: `${error.message} without the ledger reporting an outcome`,
+        feeStroops,
+        diagnosticEvents: [],
+      };
+    }
+    throw error;
+  }
   if (!included.ok) {
     return {
       kind: "failed",
@@ -864,67 +1051,56 @@ async function runInvocation(request: InvokeRequest): Promise<InvokeResult> {
 }
 
 /**
- * Run a wallet-authorized contract call, announcing its milestones and
- * recording its outcome.
+ * Run a wallet-authorized contract call, reporting its progress and recording
+ * its outcome.
  *
- * The mid-flight milestones (simulation started, Freighter approval,
- * broadcast) are announced inside `runInvocation`, at the moment they actually
- * happen. The terminal outcome — confirmed, failed or refused — is handled
- * once, here, so every return path, including each kind of refusal, gets the
- * same announcement and the same history entry without that logic being
- * repeated at every `return`. Refused calls are announced but deliberately
- * not recorded: a refusal never had a transaction to record.
+ * Progress is reported through the transaction status region
+ * (`lib/guard/txProgress.ts`, issue #539): the mid-flight stages (simulating,
+ * waiting for wallet approval, submitted) are reported inside `runInvocation`
+ * at the moment they happen, each exactly once, and the terminal outcome —
+ * confirmed, failed, refused, declined, exported, interrupted or unknown — is reported
+ * once, here, so every return path gets the same line without that logic being
+ * repeated at every `return`. Every line names the operation; none carries the
+ * envelope, its arguments or the network's raw error payload.
+ *
+ * Refused calls are reported but deliberately not recorded: a refusal never
+ * had a transaction to record.
  */
 export async function invokeWithWallet(request: InvokeRequest): Promise<InvokeResult> {
+  const progress = beginTxProgress(request.fn);
   try {
-    const result = await runInvocation(request);
-    const context = `for guard ${request.contract}`;
-    if (result.kind === "exported") {
-      announce(`Transaction XDR exported for offline signing ${context}`);
-    } else if (result.kind === "refused" && result.writeInterruption) {
-      // The provider went away or the account changed mid-write. The guidance is
-      // phase-specific and already on screen; the announcement says which phase,
-      // and deliberately does not claim the write failed — at submission time it
-      // may have landed.
-      const guidance = recoveryGuidance(result.writeInterruption);
-      announce(`${guidance.headline} ${guidance.nextStep}`, "assertive");
-    } else if (result.kind === "cancelled") {
-      // The operator's own decision, so the announcement says what did *not*
-      // happen and that nothing needs rescuing — no transaction exists to look up.
-      announce("Signing declined in the wallet — nothing was broadcast", "assertive");
-    } else if (result.kind === "refused") {
-      announce(`Transaction refused — nothing was broadcast ${context}`, "assertive");
-    } else if (result.kind === "failed") {
-      recordTx({
-        hash: result.hash,
-        operation: request.fn,
-        status: "failed",
-        feeStroops: result.feeStroops ?? null,
-        networkName: NETWORK.name,
-        networkPassphrase: request.passphrase ?? NETWORK.passphrase,
-      });
-      announce(`Transaction failed on chain ${context}`, "assertive");
-    } else if (result.kind === "submitted") {
-      recordTx({
-        hash: result.hash,
-        operation: request.fn,
-        status: "confirmed",
-        feeStroops: result.feeStroops ?? null,
-        networkName: NETWORK.name,
-        networkPassphrase: request.passphrase ?? NETWORK.passphrase,
-      });
-      announce(
-        result.ledger !== null && result.status === rpc.Api.GetTransactionStatus.SUCCESS
-          ? `Transaction confirmed on ledger ${result.ledger} ${context}`
-          : `Transaction confirmed on the network ${context}`,
-      );
-      // Only the transaction is announced here, never what the operator meant by
-      // it. A freeze's *effect* is claimed by whoever can verify it: the panic
-      // panel, which re-reads `status()` and announces "Account frozen" or the
-      // reason it did not take, and the fleet table, which has no re-read and so
-      // announces the submission itself. One announcement per write, from the
-      // place that has the evidence for it.
+    let result: InvokeResult;
+    try {
+      result = await runInvocation(request, progress);
+    } catch (error) {
+      // A decline the caller did not ask to receive as a result, or an
+      // unexpected RPC failure, is thrown back to the caller exactly as before.
+      // The region still ends the run, so it never sits on "waiting for wallet
+      // approval".
+      progress.finish(isWalletCancellation(error) ? { kind: "cancelled" } : { kind: "errored" });
+      throw error;
     }
+
+    // Nothing is recorded for an ambiguous broadcast: the history's two
+    // statuses are both claims about what the network did, and an unanswered
+    // broadcast supports neither.
+    if (result.kind === "failed" || result.kind === "submitted") {
+      recordTx({
+        hash: result.hash,
+        operation: request.fn,
+        status: result.kind === "failed" ? "failed" : "confirmed",
+        feeStroops: result.feeStroops ?? null,
+        networkName: NETWORK.name,
+        networkPassphrase: request.passphrase ?? NETWORK.passphrase,
+      });
+    }
+    // Only the transaction is reported here, never what the operator meant by
+    // it. A freeze's *effect* is claimed by whoever can verify it: the panic
+    // panel, which re-reads `status()` and announces "Account frozen" or the
+    // reason it did not take, and the fleet table, which has no re-read and so
+    // announces the submission itself. One announcement per write, from the
+    // place that has the evidence for it.
+    progress.finish(outcomeOf(result));
     return result;
   } finally {
     setPendingWrite(null);
@@ -971,16 +1147,6 @@ export function createTransactionEnvelope(
 
 export function detectExpiration(currentTime: number, maxTime: number) {
   return currentTime >= maxTime;
-}
-
-export function isWalletCancellation(error: unknown): boolean {
-  if (!error) return false;
-  if (typeof error === "object" && (error as any).name === "WalletUserRejectedError") {
-    return true;
-  }
-  const message = error instanceof Error ? error.message : String(error);
-  const normalised = message.toLowerCase();
-  return /user.*(reject|cancel|abort|close|dismiss|decline)|cancel|abort/.test(normalised);
 }
 
 export function isWalletRefusal(error: unknown): boolean {

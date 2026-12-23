@@ -4,6 +4,16 @@
 that holds no keys and runs no server code, so most changes are UI, client-side Soroban
 RPC, or tests.
 
+## Artifact Pin Changes
+
+> **Changing the pinned WASM identity affects deployment trust and requires coordinated,
+> evidence-backed review.** Before opening a PR that modifies the pinned artifact, complete
+> the **Artifact Pin Change Checklist** in `docs/operations/artifact-pin-checklist.md` and
+> reference it in your PR description.
+
+All PRs that change the pinned artifact must satisfy every item in the checklist. Pull
+requests that do not will be returned for completion.
+
 ## First run (local development walkthrough)
 
 This is a pure client-side Next.js app: there is no backend, database or API route to
@@ -97,6 +107,43 @@ defined once for this org in the
 [`stellar-agent-guard-sdk` CONTRIBUTING.md](https://github.com/aigbagbobila/stellar-agent-guard-sdk/blob/main/CONTRIBUTING.md).
 Read that first; this page only adds what is specific to the dashboard.
 
+## Contributor workflow
+
+Use this flow for every change. It keeps a PR reviewable and keeps the required `ci` check honest:
+
+1. **Pick the issue and confirm it is unclaimed.** Comment on the issue and wait for a
+   maintainer to assign it. Read its acceptance criteria and linked files before starting.
+2. **Branch from current `main`.** Fetch `origin/main` first and create a short, descriptive
+   branch such as `feat/…`, `fix/…`, `docs/…`, `security/…` or `perf/…`. Do not build on an
+   old branch or force-push over review history.
+3. **Keep the change scoped to the issue.** Make the smallest complete change that satisfies the
+   acceptance criteria. Do not rename or remove unrelated APIs, and do not mix drive-by refactors
+   into the PR. Related issues assigned to one contributor may share one PR when the changes are
+   independent and each issue has its own `Closes #N` line in the PR body (one line per issue).
+4. **Run the focused checks while working, then the gates.** At minimum run the unit test file for
+   the module you changed and `npm run typecheck`. Before pushing, run the full local gates from
+   [Local gates before pushing](#local-gates-before-pushing): typecheck, lint, format check, unit
+   tests, build, doc checks and any doc-script check affected by your change. For security changes,
+   add abuse-case tests and a threat-model note to the PR description. For performance changes,
+   include the hot path you profiled and note the before/after behaviour.
+5. **Commit with conventional messages.** Use `feat(scope): …`, `fix(scope): …`, `docs(scope): …`,
+   `security(scope): …` or `perf(scope): …`, one logical unit per commit, and mention the issue in
+   the body when useful. Follow the shared commit and label conventions above.
+6. **Open the PR from your fork to `main`.** List every issue the PR resolves with a closing
+   keyword on its own line (`Closes #123`) so GitHub closes the issues on merge. Keep the branch
+   mergeable: update it by merging `origin/main` in, resolve conflicts by keeping both sets of
+   behaviour where they are compatible, and re-run the focused checks afterwards. Never commit
+   secrets, `.env.phase3`, generated build output or local test artifacts.
+7. **Watch the required checks and review.** The `ci` workflow and its Playwright suites must pass;
+   fix failures rather than bypassing assertions. Request review from a maintainer and answer
+   review comments on the same branch. After merge, delete the branch.
+
+For work that touches a new read panel, follow
+[`docs/guides/adding-a-read-panel.md`](./docs/guides/adding-a-read-panel.md). For fixture changes,
+follow [`docs/operations/test-fixtures.md`](./docs/operations/test-fixtures.md). Keep docs true to
+code in the same PR: README claims update `docs/readme-claims.md`, and state-model changes update
+`SPEC.md` §8.
+
 ## Local gates before pushing
 
 ```bash
@@ -113,17 +160,20 @@ npm run check:docs-scripts  # validates README.md + CONTRIBUTING.md references
 What each gate is for — a failure names the gate that caught it, so this table is the
 single home for the explanations rather than a second copy elsewhere in the docs:
 
-| Gate                         | Catches                                                                                                                                       |
-| ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| `npm run typecheck`          | Type drift the bundler would otherwise erase: a changed SDK return shape, a prop that no longer exists, a narrowed union.                     |
-| `npm run lint`               | React/Next hook-order problems, unused imports, and the repository's module-boundary rules.                                                   |
-| `npm run format:check`       | Stylistic drift Prettier owns; a format failure is retried with `npm run format`, not hand-edited.                                            |
-| `npm test`                   | Unit and fuzz behaviour: encoders/decoders, policy validation, race handling, component wiring (the suite runs each file in its own process). |
-| `npm run test:e2e`           | Real browser flows against a mocked chain: guard lifecycle, policy writes, telemetry filtering/export.                                        |
-| `npm run build`              | Production compilation, route rendering and the static-export boundary.                                                                       |
-| `npm run check:no-server`    | An accidental route handler, middleware file or server action — the zero-backend boundary is architectural.                                   |
-| `npm run test:docs`          | Broken relative links and section anchors in Markdown.                                                                                        |
-| `npm run check:docs-scripts` | A `npm run …` reference in README/CONTRIBUTING whose script no longer exists.                                                                 |
+| Gate                           | Catches                                                                                                                                       |
+| ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `npm run typecheck`            | Type drift the bundler would otherwise erase: a changed SDK return shape, a prop that no longer exists, a narrowed union.                     |
+| `npm run lint`                 | React/Next hook-order problems, unused imports, and the repository's module-boundary rules.                                                   |
+| `npm run format:check`         | Stylistic drift Prettier owns; a format failure is retried with `npm run format`, not hand-edited.                                            |
+| `npm test`                     | Unit and fuzz behaviour: encoders/decoders, policy validation, race handling, component wiring (the suite runs each file in its own process). |
+| `npm run test:e2e`             | Real browser flows against a mocked chain: guard lifecycle, policy writes, telemetry filtering/export.                                        |
+| `npm run build`                | Production compilation, route rendering and the static-export boundary.                                                                       |
+| `npm run check:no-server`      | An accidental route handler, middleware file or server action — the zero-backend boundary is architectural.                                   |
+| `npm run check:sdk-provenance` | The vendored SDK tarball no longer matching `vendor/sdk-provenance.json` or the lockfile (hashed only, never unpacked).                       |
+| `npm run check:doc-routes`     | A README route with no page under `app/`, or a page the README does not document.                                                             |
+| `npm run check:security-scan`  | Secret-like content in the tree. Prints rule, path and line, never the match, and writes a job summary in CI.                                 |
+| `npm run test:docs`            | Broken relative links and section anchors in Markdown.                                                                                        |
+| `npm run check:docs-scripts`   | A `npm run …` reference in README/CONTRIBUTING whose script no longer exists.                                                                 |
 
 ### Visual regression baselines
 
@@ -162,6 +212,16 @@ These extra scripts are not part of the CI gate:
   events in 30s with FPS/heap assertions); frame-rate numbers depend on the
   runner's hardware, so it is measured locally and never gates a merge.
 
+### Test fixtures
+
+Shared fixtures (`tests/fixtures/`, `tests/mocks/`, `tests/e2e/rpcFixtures.ts`,
+`lib/guard/demoFixtures.ts`) follow one workflow: record where the bytes came from,
+commit public testnet data only (never a secret seed or `.env.phase3`), update the
+mirrored SDK vocabulary in the same PR as an SDK bump, and run the focused check for the
+fixture you touched. See [`docs/operations/test-fixtures.md`](./docs/operations/test-fixtures.md).
+`node --import tsx --test tests/unit/fixtureProvenance.test.ts` enforces its inventory,
+the redaction scan and the vocabulary match.
+
 ### Lockfile ride-along rule
 
 `package-lock.json` is committed and is the reproducibility contract (`npm ci` is the
@@ -192,6 +252,9 @@ inventory is:
 | `build`                                   | Yes — verification block                                        | documented                                                             |
 | `lint`                                    | Yes — verification block                                        | documented                                                             |
 | `typecheck`                               | Yes — verification block                                        | documented                                                             |
+| `check:sdk-provenance`                    | Yes — verification table                                        | documented                                                             |
+| `check:doc-routes`                        | Yes — verification table                                        | documented                                                             |
+| `check:security-scan`                     | Yes — verification table                                        | documented                                                             |
 | `check:docs-scripts`                      | Yes — this section and the Documentation links section          | documented                                                             |
 | `format`                                  | Yes — lockfile section                                          | documented                                                             |
 | `changelog`                               | Yes — lockfile section and Changelog section                    | documented                                                             |
@@ -324,8 +387,31 @@ named exactly **`ci`**. The `ci` workflow runs typecheck, lint, the unit tests, 
 production build, a dedicated step that re-checks the enforcement-scope statement in
 `README.md` and `SPEC.md` against the canonical constant in `lib/guard/network.ts`
 (`tests/unit/scopeStatement.test.ts`), and the Playwright end-to-end suites
-(`npm run test:e2e`, headless Chromium against a mocked chain). Rewording the boundary fails CI, which is the
+(`npm run test:e2e`, headless Chromium against a mocked chain). That suite includes
+`tests/e2e/smoke.spec.ts`, which loads every primary route — `/`, `/configure`, `/deploy`,
+`/fleet` and `/panic` — without a wallet and fails on a page error or a hydration mismatch,
+plus a chain-unreachable case that asserts a failed read is surfaced rather than rendered as
+zeros. Rewording the boundary fails CI, which is the
 point — see [Enforcement scope](README.md#enforcement-scope--read-this-before-relying-on-the-caps).
+
+## Adding a read panel
+
+A new panel that shows chain state follows the read-panel contract in
+[`docs/guides/adding-a-read-panel.md`](./docs/guides/adding-a-read-panel.md). In short:
+
+- **Typed outcomes** — every read returns `ReadResult<T>`; pending, failed and resolved (including a
+  genuine empty or zero) render differently, and no branch defaults a failure to `0`.
+- **Freshness** — a resolved value carries when it was read and the panel shows it; a failed refresh
+  is labelled, never left looking live.
+- **Cancellation** — a response for a guard, network or RPC server the operator has left is dropped
+  and not announced (the `GuardProvider` read epoch, guard-keyed state, or `lib/guard/guardScoped.ts`).
+- **Accessible errors** — failures go through `Read` / `ReadWithRetry` / `ErrorBlock` in
+  `components/bits.tsx`, name the read, and retry only that read.
+- **Tests** — the pending, failed, empty, stale-after-switch and retry cases each have a unit test.
+
+The page quotes `GuardProvider.refresh()` and `SetupWizard` as the reference implementation, and
+`tests/unit/readPanelContract.test.ts` fails if those quotes, or any file or symbol the page cites,
+drift from the code. Copy the checklist at the end of the page into the PR description.
 
 ## Keeping docs true to the code
 
@@ -354,3 +440,21 @@ bumps for both `github-actions` and `npm`.
 - Backlog: <https://github.com/aigbagbobila/stellar-agent-guard-dashboard/issues>
 - The org-wide `tier:` / `scope:` label taxonomy is described in the shared
   CONTRIBUTING.md linked above; this repo's scope label is `scope:dashboard`.
+
+## CI: e2e and visual jobs
+
+- Two Playwright jobs run on every push and pull request, on `ubuntu-latest`
+  with Chromium:
+  - **e2e**, the last step of the `ci` job in `.github/workflows/ci.yml`, which runs
+    `npm run test:e2e` (`tests/e2e/`).
+  - **visual regression** (`.github/workflows/visual-tests.yml`), which runs
+    `npm run test:visual` (`tests/visual/`) against the production build.
+- On failure, both jobs upload the Playwright HTML report and `test-results`
+  (traces, screenshots and diffs) as a workflow artifact for triage.
+- Visual baselines are generated in CI only. Do not commit the output of
+  `npm run test:visual:update`; see
+  [Visual regression baselines](#visual-regression-baselines) for the
+  `update-screenshots` flow.
+- Neither job is a required branch-protection check yet. Maintainers should
+  make them required once the suite has shown it is stable (recommended: three
+  consecutive green runs on `main`), as tracked in issue #43.

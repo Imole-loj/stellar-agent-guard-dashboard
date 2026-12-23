@@ -21,7 +21,8 @@ import {
   xdr,
   type xdr as Xdr,
 } from "@stellar/stellar-sdk";
-import { NETWORK, PHASE1_ARTIFACT, READ_SOURCE_FALLBACK } from "./network.ts";
+import { PHASE1_ARTIFACT, READ_SOURCE_FALLBACK } from "./network.ts";
+import { getActiveNetworkConfig } from "./networkSettings.ts";
 import { guardStorageLedgerKeys, hashToHex, ledgerKeyId, sha256, sha256Hex } from "./scval.ts";
 import { parseContractSpec, type ContractSpecResult } from "./contractSpecParser.ts";
 import {
@@ -41,8 +42,141 @@ import { decodeValidationOutcome, type ValidationOutcome } from "./policyPreflig
 import { withTimeout, DashboardReadError } from "./timeout.ts";
 import { buildReadDiagnostic, redactDiagnosticText } from "../rpc/timeouts.ts";
 
-export function createServer(rpcUrl: string = NETWORK.rpcUrl): rpc.Server {
-  return new rpc.Server(rpcUrl);
+const expectedNetworkByServer = new WeakMap<rpc.Server, string>();
+
+export interface CreateServerOptions {
+  /** The selected network name carried into the client initialization (#21). */
+  expectedNetwork?: string;
+  allowHttp?: boolean;
+}
+
+/**
+ * Create the Soroban RPC client for an endpoint, defaulting to the active
+ * network selection. `expectedNetwork` is recorded on the client so callers and
+ * tests can assert the network interlock that was used at initialization.
+ */
+export function createServer(
+  rpcUrl: string = getActiveNetworkConfig().rpcUrl,
+  options: CreateServerOptions = {},
+): rpc.Server {
+  const allowHttp =
+    options.allowHttp ??
+    /^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:\/|$)/i.test(rpcUrl);
+  const server = new rpc.Server(rpcUrl, allowHttp ? { allowHttp: true } : {});
+  if (options.expectedNetwork !== undefined) {
+    expectedNetworkByServer.set(server, options.expectedNetwork);
+  }
+  return server;
+}
+
+/** The expectedNetwork passed when a client was created, or undefined for external clients. */
+export function expectedNetworkOf(server: rpc.Server): string | undefined {
+  return expectedNetworkByServer.get(server);
+}
+
+/**
+ * Read-side ledger-key caches (#776).
+ *
+ * `readContractStorage` polls every few seconds and rebuilt the same Address +
+ * XDR ledger keys (and encoded each key to an id) on every poll; the storage
+ * explorer and window reads also rebuilt the persistent-entry key each time.
+ * Ledger keys are immutable values, so the built keys and their hex ids are
+ * cached in small bounded LRUs keyed by guard/contract and data key name.
+ */
+const LEDGER_KEY_CACHE_LIMIT = 32;
+const persistentKeyCacheLimit = 64;
+
+interface StorageKeySet {
+  keys: xdr.LedgerKey[];
+  ids: string[];
+}
+
+let storageKeyCache = new Map<string, StorageKeySet>();
+let persistentKeyCache = new Map<string, xdr.LedgerKey>();
+let chainCacheStats = {
+  storageKeyHits: 0,
+  storageKeyMisses: 0,
+  persistentKeyHits: 0,
+  persistentKeyMisses: 0,
+};
+
+/** Reset read caches and counters. For tests. */
+export function resetChainReadCachesForTest(): void {
+  storageKeyCache = new Map();
+  persistentKeyCache = new Map();
+  chainCacheStats = {
+    storageKeyHits: 0,
+    storageKeyMisses: 0,
+    persistentKeyHits: 0,
+    persistentKeyMisses: 0,
+  };
+}
+
+/** Read-cache hit/miss counters. For tests and diagnostics. */
+export function chainReadCacheStatsForTest(): {
+  storageKeyHits: number;
+  storageKeyMisses: number;
+  persistentKeyHits: number;
+  persistentKeyMisses: number;
+} {
+  return { ...chainCacheStats };
+}
+
+function touchLru<K, V>(cache: Map<K, V>, key: K, value: V, limit: number): void {
+  cache.delete(key);
+  cache.set(key, value);
+  if (cache.size > limit) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+}
+
+/** Built storage keys and their ids for a guard, reused across polls. */
+function cachedStorageKeySet(guard: string): StorageKeySet {
+  const cached = storageKeyCache.get(guard);
+  if (cached) {
+    chainCacheStats.storageKeyHits += 1;
+    touchLru(storageKeyCache, guard, cached, LEDGER_KEY_CACHE_LIMIT);
+    return cached;
+  }
+  chainCacheStats.storageKeyMisses += 1;
+  const scAddress = new Address(guard).toScAddress();
+  const instanceKey = xdr.LedgerKey.contractData(
+    new xdr.LedgerKeyContractData({
+      contract: scAddress,
+      key: xdr.ScVal.scvLedgerKeyContractInstance(),
+      durability: xdr.ContractDataDurability.persistent,
+    }),
+  );
+  const keys = [
+    instanceKey,
+    ...guardStorageLedgerKeys(guard),
+    ...guardedTemporaryLedgerKeys(guard),
+  ];
+  const entry: StorageKeySet = { keys, ids: keys.map((key) => ledgerKeyId(key)) };
+  touchLru(storageKeyCache, guard, entry, LEDGER_KEY_CACHE_LIMIT);
+  return entry;
+}
+
+/** Built persistent-entry ledger key for one contract + data key. */
+function cachedPersistentKey(contractId: string, dataKeyName: string): xdr.LedgerKey {
+  const key = `${contractId}:${dataKeyName}`;
+  const cached = persistentKeyCache.get(key);
+  if (cached) {
+    chainCacheStats.persistentKeyHits += 1;
+    touchLru(persistentKeyCache, key, cached, persistentKeyCacheLimit);
+    return cached;
+  }
+  chainCacheStats.persistentKeyMisses += 1;
+  const ledgerKey = xdr.LedgerKey.contractData(
+    new xdr.LedgerKeyContractData({
+      contract: new Address(contractId).toScAddress(),
+      key: xdr.ScVal.scvVec([xdr.ScVal.scvSymbol(dataKeyName)]),
+      durability: xdr.ContractDataDurability.persistent,
+    }),
+  );
+  touchLru(persistentKeyCache, key, ledgerKey, persistentKeyCacheLimit);
+  return ledgerKey;
 }
 
 /**
@@ -88,7 +222,7 @@ function readFailure(
     diagnostic: buildReadDiagnostic({
       operation,
       endpoint: endpointOf(server),
-      network: NETWORK.name,
+      network: getActiveNetworkConfig().name,
     }).text,
   };
 }
@@ -117,7 +251,7 @@ export async function readContract<T = unknown>(
       const account = new Account(source, "0");
       const tx = new TransactionBuilder(account, {
         fee: "100",
-        networkPassphrase: NETWORK.passphrase,
+        networkPassphrase: getActiveNetworkConfig().passphrase,
       })
         .addOperation(
           Operation.invokeContractFunction({ contract: contractId, function: fn, args }),
@@ -141,13 +275,50 @@ export async function readContract<T = unknown>(
   }
 }
 
+export function isValidGuardStatus(val: unknown): val is GuardStatus {
+  if (!val || typeof val !== "object" || Array.isArray(val)) return false;
+  const s = val as Record<string, unknown>;
+  const hasAdminFrozen = typeof s.admin_frozen === "boolean";
+  const hasHeartbeatExpired = typeof s.heartbeat_expired === "boolean";
+  const hasLastHeartbeat =
+    typeof s.last_heartbeat === "bigint" || typeof s.last_heartbeat === "number";
+  const hasNow = typeof s.now === "bigint" || typeof s.now === "number";
+  return hasAdminFrozen && hasHeartbeatExpired && hasLastHeartbeat && hasNow;
+}
+
+export function isValidPolicyConfig(val: unknown): val is PolicyConfig {
+  if (!val || typeof val !== "object" || Array.isArray(val)) return false;
+  const p = val as Record<string, unknown>;
+  return (
+    typeof p.per_tx_cap === "bigint" &&
+    typeof p.window_secs === "bigint" &&
+    typeof p.window_cap === "bigint" &&
+    Array.isArray(p.assets) &&
+    Array.isArray(p.protocols) &&
+    Array.isArray(p.recipients) &&
+    typeof p.allow_any_recipient === "boolean" &&
+    typeof p.active_from === "bigint" &&
+    typeof p.active_until === "bigint" &&
+    typeof p.paused === "boolean" &&
+    typeof p.dms_grace_secs === "bigint"
+  );
+}
+
 export async function readStatus(
   server: rpc.Server,
   guard: string,
   source?: string,
 ): Promise<ReadResult<GuardStatus>> {
   return await withTimeout(async () => {
-    return readContract<GuardStatus>(server, guard, "status", [], source);
+    return readContract<GuardStatus>(server, guard, "status", [], source, (retval) => {
+      const native = scValToNative(retval);
+      if (!isValidGuardStatus(native)) {
+        throw new Error(
+          "malformed GuardStatus payload from RPC: missing required status fields (not in guard's shape)",
+        );
+      }
+      return native;
+    });
   });
 }
 
@@ -164,9 +335,14 @@ export function readPolicy(
   guard: string,
   source?: string,
 ): Promise<ReadResult<PolicyConfig | null>> {
-  return readContract<PolicyConfig | null>(server, guard, "policy", [], source, (retval) =>
-    retval.type === "scvVoid" ? null : decodePolicy(retval),
-  );
+  return readContract<PolicyConfig | null>(server, guard, "policy", [], source, (retval) => {
+    if (retval.type === "scvVoid") return null;
+    const policy = decodePolicy(retval);
+    if (!isValidPolicyConfig(policy)) {
+      throw new Error("malformed PolicyConfig payload from RPC: missing required policy fields");
+    }
+    return policy;
+  });
 }
 
 /**
@@ -212,13 +388,7 @@ export async function readPersistentEntry<T = unknown>(
 ): Promise<ReadResult<T | null>> {
   try {
     return await withTimeout(async () => {
-      const key = xdr.LedgerKey.contractData(
-        new xdr.LedgerKeyContractData({
-          contract: new Address(contractId).toScAddress(),
-          key: xdr.ScVal.scvVec([xdr.ScVal.scvSymbol(dataKeyName)]),
-          durability: xdr.ContractDataDurability.persistent,
-        }),
-      );
+      const key = cachedPersistentKey(contractId, dataKeyName);
       const response = await server.getLedgerEntries(key);
       const entry = response.entries?.[0] as unknown as
         | {
@@ -264,21 +434,9 @@ export async function readContractStorage(
 ): Promise<ReadResult<StorageEntryView[]>> {
   try {
     return await withTimeout(async () => {
-      const scAddress = new Address(guard).toScAddress();
-      // The contract-instance entry is itself a contract-data key whose ScVal is
-      // `LedgerKey::ContractInstance`; the host stores it under `persistent`.
-      const instanceKey = xdr.LedgerKey.contractData(
-        new xdr.LedgerKeyContractData({
-          contract: scAddress,
-          key: xdr.ScVal.scvLedgerKeyContractInstance(),
-          durability: xdr.ContractDataDurability.persistent,
-        }),
-      );
-      const keys = [
-        instanceKey,
-        ...guardStorageLedgerKeys(guard),
-        ...guardedTemporaryLedgerKeys(guard),
-      ];
+      // Cached per guard: the keys and their hex ids are immutable, so polls
+      // reuse them instead of re-encoding every key on each refresh (#776).
+      const { keys, ids } = cachedStorageKeySet(guard);
 
       const response = await server.getLedgerEntries(...keys);
       const latestLedger = response.latestLedger ?? null;
@@ -291,8 +449,9 @@ export async function readContractStorage(
       }
 
       const views: StorageEntryView[] = [];
-      for (const key of keys) {
-        const id = ledgerKeyId(key);
+      for (let index = 0; index < keys.length; index += 1) {
+        const key = keys[index]!;
+        const id = ids[index]!;
         const found = byKeyId.get(id);
         if (found) {
           views.push(found);
@@ -374,15 +533,67 @@ export async function readWindow(
 export async function readNativeXlmBalance(
   server: rpc.Server,
   guard: string,
-  passphrase: string = NETWORK.passphrase,
+  passphrase: string = getActiveNetworkConfig().passphrase,
 ): Promise<ReadResult<bigint>> {
   try {
     const response = await server.getAssetBalance(guard, Asset.native(), passphrase);
+    if (!response || typeof response !== "object") {
+      return readFailure(
+        server,
+        "getAssetBalance(native XLM)",
+        "malformed RPC response: expected asset balance object",
+      );
+    }
     const entry = response.balanceEntry;
     if (!entry) return { ok: true, value: 0n };
-    return { ok: true, value: BigInt(entry.amount) };
+    if (typeof entry !== "object" || entry.amount === undefined || entry.amount === null) {
+      return readFailure(
+        server,
+        "getAssetBalance(native XLM)",
+        "malformed balanceEntry: missing amount",
+      );
+    }
+    const amountStr = String(entry.amount).trim();
+    if (!/^\d+$/.test(amountStr)) {
+      return readFailure(
+        server,
+        "getAssetBalance(native XLM)",
+        `malformed balanceEntry: invalid amount "${entry.amount}"`,
+      );
+    }
+    return { ok: true, value: BigInt(amountStr) };
   } catch (error) {
     return readFailure(server, "getAssetBalance(native XLM)", error);
+  }
+}
+
+/**
+ * Read a token SAC balance for an account or contract address through Soroban
+ * simulation. Failures remain ReadResult errors; they are never converted to 0.
+ */
+export async function readTokenBalance(
+  server: rpc.Server,
+  tokenContract: string,
+  holder: string,
+): Promise<ReadResult<bigint>> {
+  try {
+    const holderAddress = Address.fromString(holder);
+    return await readContract(
+      server,
+      tokenContract,
+      "balance",
+      [holderAddress.toScVal()],
+      undefined,
+      (retval) => {
+        const value = scValToNative(retval);
+        if (typeof value !== "bigint" || value < 0n) {
+          throw new Error("malformed token balance payload: expected a non-negative integer");
+        }
+        return value;
+      },
+    );
+  } catch (error) {
+    return readFailure(server, "balance()", error);
   }
 }
 
@@ -568,7 +779,7 @@ export async function predictContractId(params: {
   salt: Uint8Array;
   passphrase?: string;
 }): Promise<string> {
-  const passphrase = params.passphrase ?? NETWORK.passphrase;
+  const passphrase = params.passphrase ?? getActiveNetworkConfig().passphrase;
   const networkId = await sha256(new TextEncoder().encode(passphrase));
   const preimage = xdr.HashIdPreimage.envelopeTypeContractId(
     new xdr.HashIdPreimageContractId({

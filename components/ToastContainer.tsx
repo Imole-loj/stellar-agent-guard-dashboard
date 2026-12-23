@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useId, useState } from "react";
 import { toastStore, useToast, type Toast } from "../lib/guard/useToast.ts";
 import { classifyFailure } from "../lib/guard/recoveryGuidance.ts";
 import { RecoveryGuidanceBlock } from "./RecoveryGuidance.tsx";
@@ -30,20 +30,22 @@ async function copyText(text: string): Promise<boolean> {
 function ErrorDetails({ toast }: { toast: Toast }) {
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
-  if (!toast.error) return null;
+  const detailsId = useId();
+  if (toast.kind !== "error" && !toast.error) return null;
 
+  const message = toast.error?.message ?? toast.detail ?? toast.title;
   const raw = [
-    toast.error.message,
-    toast.error.status !== undefined ? `status: ${toast.error.status}` : null,
-    toast.error.stack ?? null,
+    message,
+    toast.error?.status !== undefined ? `status: ${toast.error.status}` : null,
+    toast.error?.stack ?? null,
   ]
     .filter((part): part is string => part !== null)
     .join("\n");
   // Guidance is additive: the raw message above stays exactly as reported.
   const guidance = classifyFailure({
-    message: toast.error.message,
-    context: toast.error.context ?? "read",
-    ...(toast.error.stage !== undefined ? { stage: toast.error.stage } : {}),
+    message,
+    context: toast.error?.context ?? "write",
+    ...(toast.error?.stage !== undefined ? { stage: toast.error.stage } : {}),
   });
 
   return (
@@ -53,12 +55,13 @@ function ErrorDetails({ toast }: { toast: Toast }) {
         type="button"
         className="tiny toast-details-toggle"
         aria-expanded={open}
+        aria-controls={detailsId}
         onClick={() => setOpen((o) => !o)}
       >
         {open ? "Hide error details" : "View error details"}
       </button>
       {open && (
-        <div className="toast-details-body">
+        <div className="toast-details-body" id={detailsId}>
           <pre className="mono toast-details-raw">{raw}</pre>
           <button
             type="button"

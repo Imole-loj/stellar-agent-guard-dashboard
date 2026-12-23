@@ -1,6 +1,14 @@
 "use client";
 
-import { memo, useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { describeGuardEvent, explainReason, GUARD_EVENT_TOPICS } from "stellar-agent-guard-sdk";
 import type { GuardEvent } from "stellar-agent-guard-sdk";
 import {
@@ -11,8 +19,9 @@ import {
 import { useGuard, useGuardEvents } from "./GuardProvider.tsx";
 import { TelemetryAlerts } from "./TelemetryAlerts.tsx";
 import { TelemetryChart } from "./TelemetryChart.tsx";
-import { ErrorBlock, Skeleton, TimeAgo, short, starLink, TxHashCell } from "./bits.tsx";
+import { EmptyState, ErrorBlock, Skeleton, TimeAgo, short, starLink, TxHashCell } from "./bits.tsx";
 import { DateRangePicker } from "./DateRangePicker.tsx";
+import { EventRowMenu } from "./EventRowMenu.tsx";
 import type { RangePreset, TimeRange } from "../lib/guard/ledgerTime.ts";
 import { density, initDensityStore } from "../lib/guard/densityStore.ts";
 import {
@@ -25,9 +34,15 @@ import { NETWORK } from "../lib/guard/network.ts";
 import { loadScopedValue, saveScopedValue } from "../lib/guard/guardScoped.ts";
 import { useAnnounce } from "../lib/guard/useAnnounce.ts";
 import { eventsToCsv, eventsToJson, exportFilename } from "../lib/guard/eventExport.ts";
-import { buildExportScope, describeExportScope } from "../lib/guard/exportScope.ts";
+import {
+  buildExportScope,
+  describeExportScope,
+  exportFormatTitle,
+} from "../lib/guard/exportScope.ts";
 import { POLL_PHASE_WORDS, type PollPhase } from "../lib/guard/feedHealth.ts";
 import {
+  bookmarkToggled,
+  feedRefreshed,
   markNotStored,
   markRejected,
   markRemoved,
@@ -45,6 +60,19 @@ import {
   type EventMark,
   type MarkPatch,
 } from "../lib/guard/eventMarks.ts";
+import {
+  bookmarkBucketFor,
+  buildTimeline,
+  loadBookmarks,
+  mergeBookmarks,
+  removeBookmark,
+  rowAnchorId,
+  toggleBookmark,
+  type BookmarkRecord,
+  type TimelineItem,
+  type TimelineOrdering,
+} from "../lib/guard/investigations.ts";
+import { describeFeedFailures, feedFailuresHeadline } from "../lib/guard/feedRefresh.ts";
 import { BlockedEventBadge } from "./BlockedEventBadge.tsx";
 import { useDemoMode } from "../lib/guard/useDemoMode.ts";
 import {
@@ -56,6 +84,17 @@ import {
   type VerdictFilter,
 } from "../lib/guard/telemetryExport.ts";
 import { severityFor } from "../lib/guard/feedSeverity.ts";
+import {
+  FALLBACK_VIEWPORT_HEIGHT,
+  VIRTUAL_OVERSCAN_ROWS,
+  computeVirtualWindow,
+  feedRowHeight,
+} from "../lib/guard/feedVirtualization.ts";
+import {
+  describeUnknownFields,
+  provenanceForEvent,
+  summarizeProvenance,
+} from "../lib/guard/decodeProvenance.ts";
 import { formatEventTimestamp } from "../lib/guard/time.ts";
 import { decodeUrlState, writeUrlState } from "../lib/guard/urlState.ts";
 import { eventHref, eventLinkTargetFor, writeEventLink } from "../lib/guard/eventLink.ts";
@@ -69,6 +108,63 @@ import {
 
 /** The scoped-state base under which each guard's feed filter is remembered. */
 const SCOPED_FILTER_BASE = "feedFilter";
+
+/**
+ * The one document that explains why the table can be short, empty, or missing
+ * a stretch of history (#491).
+ *
+ * Linked from the four places the panel reports an absence — the health line, a
+ * gap notice, the empty table, and an empty filtered view — because each of them
+ * can be read as "nothing happened", and only one of those readings is usually
+ * correct. The labels differ per context so the link says what *that* absence
+ * might mean; the document behind all four is the same, and its numbers come
+ * from this repository's own constants.
+ */
+const EVENT_HISTORY_DOC_HREF =
+  "https://github.com/Stellar-Agent-Guard/stellar-agent-guard-dashboard/blob/main/docs/concepts/historical-event-availability.md";
+
+function AvailabilityDocLink({ label }: { label: string }) {
+  return (
+    <a
+      className="tiny"
+      href={EVENT_HISTORY_DOC_HREF}
+      target="_blank"
+      rel="noreferrer"
+      title={EVENT_HISTORY_DOC_HREF}
+      data-testid="feed-availability-doc"
+    >
+      {label} ↗
+    </a>
+  );
+}
+
+/**
+ * The buckets the timeline reads: the ones already loaded this session, and
+ * storage for the rest. Kept outside the component so the count announced right
+ * after a toggle and the list rendered on the next render come from one
+ * computation rather than two that can drift.
+ */
+function readBuckets(
+  loaded: Record<string, BookmarkRecord[]>,
+  guards: readonly string[],
+): BookmarkRecord[][] {
+  return guards.map((guard) => loaded[guard] ?? loadBookmarks(guard));
+}
+
+/**
+ * How a timeline item says what placed it (#489).
+ *
+ * "ledger time" and "observed locally" are different kinds of fact: a
+ * diagnostic row was never broadcast, so there is no ledger close to put it
+ * against, and sorting it silently among the dated rows would present this
+ * console's clock as chain time. An item with neither is labelled for what it
+ * is rather than dropped or guessed at.
+ */
+const ORDERING_LABELS: Record<TimelineOrdering, string> = {
+  ledger: "ledger time",
+  observed: "observed locally",
+  missing: "no ordering data",
+};
 
 /** Human names for the topic filter's options, keyed by the topic symbol. */
 const TOPIC_LABELS: Record<string, string> = {
@@ -277,6 +373,108 @@ export function TelemetryFeed() {
   const filterActive = isFilterActive(filter) || selectedGuards.size > 0 || bookmarkedOnly;
 
   /*
+   * Windowing for high-throughput feeds (issue #19). Small feeds stay fully
+   * mounted; above `VIRTUALIZE_ROW_THRESHOLD` only the viewport rows plus an
+   * overscan margin render. Counts, exports, bookmarks and blocked-event batching
+   * keep reading `rows`/`events`, never the mounted slice.
+   */
+  const scrollerRef = useRef<HTMLDivElement>(null);
+  const pendingAnchorRef = useRef<string | null>(null);
+  const [viewport, setViewport] = useState({
+    scrollTop: 0,
+    height: FALLBACK_VIEWPORT_HEIGHT,
+  });
+  const rowHeight = feedRowHeight(densityState);
+  const hasRows = rows.length > 0;
+
+  useEffect(() => {
+    const scroller = scrollerRef.current;
+    if (!scroller) return;
+    let frame: number | null = null;
+    const measure = () => {
+      const height = scroller.clientHeight;
+      const scrollTop = scroller.scrollTop;
+      setViewport((current) =>
+        current.scrollTop === scrollTop && current.height === (height > 0 ? height : current.height)
+          ? current
+          : { scrollTop, height: height > 0 ? height : current.height },
+      );
+    };
+    measure();
+    const schedule = (callback: () => void): number => {
+      if (typeof requestAnimationFrame === "function") return requestAnimationFrame(callback);
+      return setTimeout(callback, 16) as unknown as number;
+    };
+    const cancel = (handle: number): void => {
+      if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(handle);
+      else clearTimeout(handle);
+    };
+    const onScroll = () => {
+      if (frame !== null) return;
+      frame = schedule(() => {
+        frame = null;
+        setViewport((current) =>
+          current.scrollTop === scroller.scrollTop
+            ? current
+            : { ...current, scrollTop: scroller.scrollTop },
+        );
+      });
+    };
+    scroller.addEventListener("scroll", onScroll, { passive: true });
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(measure);
+      observer.observe(scroller);
+    }
+    return () => {
+      scroller.removeEventListener("scroll", onScroll);
+      observer?.disconnect();
+      if (frame !== null) cancel(frame);
+    };
+  }, [hasRows]);
+
+  const virtual = useMemo(
+    () =>
+      computeVirtualWindow({
+        totalRows: rows.length,
+        scrollTop: viewport.scrollTop,
+        viewportHeight: viewport.height,
+        rowHeight,
+        overscan: VIRTUAL_OVERSCAN_ROWS,
+      }),
+    [rows.length, viewport.scrollTop, viewport.height, rowHeight],
+  );
+  const visibleRows = virtual.virtualized ? rows.slice(virtual.startIndex, virtual.endIndex) : rows;
+
+  useEffect(() => {
+    const anchorId = pendingAnchorRef.current;
+    if (anchorId === null) return;
+    const row = document.getElementById(anchorId);
+    if (!row) return;
+    pendingAnchorRef.current = null;
+    focusRow(row);
+  }, [virtual.startIndex, virtual.endIndex, rows.length]);
+
+  /**
+   * Follow a timeline bookmark to its row. A windowed row that is not mounted
+   * yet is first scrolled into the window by index, then focused once mounted.
+   */
+  function followAnchor(anchorId: string): void {
+    const row = document.getElementById(anchorId);
+    if (row) {
+      focusRow(row);
+      return;
+    }
+    const index = rows.findIndex((event) => rowAnchorId(event.id) === anchorId);
+    const scroller = scrollerRef.current;
+    if (index < 0 || !scroller) return;
+    pendingAnchorRef.current = anchorId;
+    const top = Math.max(0, index * rowHeight - viewport.height / 2);
+    scroller.scrollTop = top;
+    setViewport((current) => ({ ...current, scrollTop: top }));
+  }
+
+  /*
     Two counts, because they answer different questions and conflating them is how
     a saved mark comes to look lost: `marksStored` is everything this browser holds
     for the guards in view, `marksInBuffer` is the subset sitting on events the feed
@@ -397,6 +595,102 @@ export function TelemetryFeed() {
    * Stable across renders, which is what lets the memoised row take it as a prop
    * without defeating its own memoisation.
    */
+  /**
+   * Refresh the current window (#488), then say what the round did.
+   *
+   * The counts are read from the outcome rather than from the table: the feed's
+   * own buffer is capped and de-duplicated, so "4 events" from the round and "4
+   * rows" on screen are different numbers, and the operator pressed this button
+   * to find out about the round.
+   *
+   * A `null` outcome means no request was made — the watch had already stopped —
+   * and silence is the honest report. Announcing "refreshed" for a press that
+   * polled nothing is how an operator stops believing the announcements.
+   */
+  async function onRefresh() {
+    if (!feed.refresh) return;
+    const outcome = await feed.refresh();
+    if (!outcome) return;
+    const spoken = feedRefreshed(outcome);
+    announce(spoken.message, spoken.priority);
+  }
+
+  /**
+   * Bookmarks and the investigation timeline (#489).
+   *
+   * A bookmark outlives the row it came from: the table is a window, and the
+   * feed's buffer, the filter, the tailed set and the guard on screen all change
+   * underneath it. So the timeline reads its own records, merged across every
+   * saved guard, and only *adds* the link to a row when that row happens to be
+   * on screen — it never claims a sequence the buffer still holds.
+   *
+   * The buckets are read lazily and cached in state by guard address: a guard
+   * whose bucket has not been touched this render is read from storage, exactly
+   * the way the per-guard filter above is. Nothing is written except through
+   * `toggleBookmark`, which keeps the bucket's own scoped key.
+   */
+  const [bookmarkBuckets, setBookmarkBuckets] = useState<Record<string, BookmarkRecord[]>>({});
+  const bookmarkGuards = useMemo(() => {
+    const guards = new Set<string>([guard]);
+    for (const instance of instances) guards.add(instance.guard);
+    return [...guards];
+  }, [guard, instances]);
+
+  const bookmarkRecords = useMemo(
+    () => mergeBookmarks(readBuckets(bookmarkBuckets, bookmarkGuards)),
+    [bookmarkBuckets, bookmarkGuards],
+  );
+  const bookmarkedIds = useMemo(
+    () => new Set(bookmarkRecords.map((record) => record.eventId)),
+    [bookmarkRecords],
+  );
+  // Deliberately not a `useMemo`. `rows` is a fresh array on every render (it is
+  // a filter, not a cached value), so a memo keyed on it would recompute every
+  // render while claiming a stabilisation it never provided — and the compiler
+  // refuses to preserve one. The set is a scan of at most the buffer's 250 rows.
+  const timeline = buildTimeline(bookmarkRecords, new Set(rows.map((row) => row.id)));
+
+  // A `useCallback`, not a plain function: the rows are memo components, and a
+  // handler that changed identity every render would re-render the whole table on
+  // each poll batch for a button that only one row's state actually followed.
+  const onToggleBookmark = useCallback(
+    (event: TelemetryEvent) => {
+      const bucket = bookmarkBucketFor(event, guard);
+      const outcome = toggleBookmark({
+        event,
+        guard: bucket,
+        bookmarkedAt: new Date().toISOString(),
+      });
+      const next = { ...bookmarkBuckets, [bucket]: outcome.records };
+      setBookmarkBuckets(next);
+      // The total is counted from the buckets the timeline will read on the next
+      // render, so the number the operator hears is the number they then see —
+      // including the bookmarks held for guards that are not on screen.
+      const total = mergeBookmarks(readBuckets(next, bookmarkGuards)).length;
+      const spoken = bookmarkToggled({ bookmarked: outcome.bookmarked, total });
+      announce(spoken.message, spoken.priority);
+    },
+    [announce, bookmarkBuckets, bookmarkGuards, guard],
+  );
+
+  /**
+   * Take a bookmark off from the timeline itself, for an item whose row has
+   * already left the table. Removal only: pressing the entry of a row that is
+   * gone must not re-add a bookmark that was deleted elsewhere.
+   */
+  function onRemoveBookmark(record: BookmarkRecord) {
+    const next = {
+      ...bookmarkBuckets,
+      [record.guard]: removeBookmark({ eventId: record.eventId, guard: record.guard }),
+    };
+    setBookmarkBuckets(next);
+    const spoken = bookmarkToggled({
+      bookmarked: false,
+      total: mergeBookmarks(readBuckets(next, bookmarkGuards)).length,
+    });
+    announce(spoken.message, spoken.priority);
+  }
+
   const applyMark = useCallback(
     (event: GuardEvent, patch: MarkPatch, kind: MarkKind): string | null => {
       const before = eventMarks.markFor(event);
@@ -448,6 +742,25 @@ export function TelemetryFeed() {
             </button>
           ) : (
             <button onClick={startWatching}>Start watching</button>
+          )}
+          {/*
+            Manual refresh (#488). Only offered while a tail is running, because
+            the thing it re-reads is the live cursor: with the tail stopped, or
+            with a historical range on screen, there is no current window to
+            refresh. Disabled during a round rather than starting a second one —
+            the request is remembered and served by that round's successor, so a
+            press is never lost and never overlaps.
+          */}
+          {feed.watching && (
+            <button
+              className="secondary"
+              data-testid="feed-refresh"
+              onClick={() => void onRefresh()}
+              disabled={feed.health.polling}
+              title="Ask the RPC for the current window again now. The cursor is kept, so nothing is re-fetched and nothing is skipped."
+            >
+              {feed.health.polling ? "Polling…" : "Refresh now"}
+            </button>
           )}
           {stream.paused ? (
             <button onClick={onResume}>
@@ -594,7 +907,7 @@ export function TelemetryFeed() {
           className="secondary"
           onClick={() => downloadExport("csv")}
           disabled={scope.rowCount === 0}
-          title="Stable append-only schema (docs/export-schema.md): schema_version, guard, topic, kind, source, decision, reason, reason_label, ledger, ledger_closed_at, transaction_hash — BOM-prefixed for Excel"
+          title={exportFormatTitle("csv")}
         >
           Export CSV
         </button>
@@ -602,7 +915,7 @@ export function TelemetryFeed() {
           className="secondary"
           onClick={() => downloadExport("json")}
           disabled={scope.rowCount === 0}
-          title="Same schema as the CSV export, as one JSON object: schemaVersion, columns, guard, rows"
+          title={exportFormatTitle("json")}
         >
           Export JSON
         </button>
@@ -610,12 +923,13 @@ export function TelemetryFeed() {
           className="secondary"
           onClick={() =>
             downloadText(
-              "guard-telemetry.ndjson",
+              exportFilename(guard, "ndjson", scope.rowCount),
               telemetryToNdjson(scope.rows),
               "application/x-ndjson",
             )
           }
           disabled={scope.rowCount === 0}
+          title={exportFormatTitle("ndjson")}
         >
           Export NDJSON
         </button>
@@ -623,7 +937,7 @@ export function TelemetryFeed() {
           className="secondary"
           onClick={exportAuditLog}
           disabled={scope.rowCount === 0}
-          title="NDJSON audit log: a header line, then decoded fields, verdict, ledger, transaction hash and the raw event XDR per event (terms in docs/glossary.md — XDR, Ledger, Stroop)"
+          title={exportFormatTitle("audit")}
         >
           Export audit log
         </button>
@@ -747,8 +1061,25 @@ export function TelemetryFeed() {
             (Last attempt <TimeAgo iso={feed.lastPolledAt} suffix=" ago" />
             .)
           </>
-        )}
+        )}{" "}
+        <AvailabilityDocLink label="Why an empty table is not proof of no activity" />
       </p>
+
+      {(feed.failures ?? []).length > 0 && (
+        <div
+          className="notice danger"
+          role="alert"
+          aria-label="Tailed guards whose poll failed"
+          data-testid="feed-guard-failures"
+        >
+          <strong>{feedFailuresHeadline(feed.failures ?? [])}</strong>
+          {describeFeedFailures(feed.failures ?? [], feed.guards.length).map((line) => (
+            <span className="tiny" key={line}>
+              {line}
+            </span>
+          ))}
+        </div>
+      )}
 
       {feed.guards.length > 0 && (
         <p className="tiny muted" style={{ marginTop: 8 }}>
@@ -797,6 +1128,7 @@ export function TelemetryFeed() {
               {describeFeedGap(notice.unsettled).range} This clears once a later poll is consistent.
             </span>
           )}
+          <AvailabilityDocLink label="How far back this endpoint can go, and what a lost range means" />
         </div>
       ))}
 
@@ -893,46 +1225,135 @@ export function TelemetryFeed() {
                     <td>
                       <Skeleton lines={1} />
                     </td>
+                    <td>
+                      <Skeleton lines={1} />
+                    </td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
         ) : (
-          <p className="tiny muted">
-            {feed.watching
-              ? feed.guards.length > 1
-                ? "No events from these guards yet. Lifecycle events (policy set, frozen, heartbeat) and allowed decisions appear here as they settle."
-                : "No events from this guard yet. Lifecycle events (policy set, frozen, heartbeat) and allowed decisions appear here as they settle."
-              : feed.guards.length > 1
-                ? "Start watching to tail these guards' events."
-                : "Start watching to tail this guard's events."}
-          </p>
+          <EmptyState
+            testId="telemetry-empty"
+            title={
+              feed.watching
+                ? feed.guards.length > 1
+                  ? "No events from these guards yet"
+                  : "No events from this guard yet"
+                : feed.guards.length > 1
+                  ? "Start watching to tail these guards' events."
+                  : "Start watching to tail this guard's events."
+            }
+            hint={
+              feed.watching
+                ? "Lifecycle events (policy set, frozen, heartbeat) and allowed decisions appear here as they settle."
+                : "The feed shows nothing until a poll is running."
+            }
+            details={
+              feed.watching ? <AvailabilityDocLink label="Why nothing appears here" /> : undefined
+            }
+          />
         )
       ) : rows.length === 0 ? (
-        <p className="tiny muted">
-          No events match the current filter. The feed still holds {guardVisible.length} event(s);
-          widen the verdict, topic, contract
-          {selectedGuards.size > 0 ? ", guard" : ""}
-          {bookmarkedOnly ? " or bookmark" : ""} filter to see them.
-        </p>
+        <EmptyState
+          testId="telemetry-filter-empty"
+          title="No events match the current filter."
+          hint={
+            <>
+              The feed still holds {guardVisible.length} event(s); widen the verdict, topic,
+              contract
+              {selectedGuards.size > 0 ? ", guard" : ""}
+              {bookmarkedOnly ? " or bookmark" : ""} filter to see them.{" "}
+            </>
+          }
+          details={<AvailabilityDocLink label="What the feed held before the filter was applied" />}
+        />
       ) : (
-        <div className="scrolly table-stack">
-          <table className={`events stack ${densityState === "compact" ? "compact" : ""}`}>
+        <div className="scrolly table-stack" ref={scrollerRef}>
+          <table
+            className={`events stack ${densityState === "compact" ? "compact" : ""}`}
+            data-total-rows={rows.length}
+            data-virtualized={virtual.virtualized ? "true" : "false"}
+          >
             {feedHead}
-            <tbody>
-              {rows.map((event) => (
+            <tbody data-visible-rows={virtual.visibleCount}>
+              {virtual.virtualized && virtual.topSpacerHeight > 0 && (
+                <tr aria-hidden="true" className="virtual-spacer">
+                  <td
+                    colSpan={7}
+                    style={{ height: virtual.topSpacerHeight, padding: 0, border: 0 }}
+                  />
+                </tr>
+              )}
+              {visibleRows.map((event) => (
                 <TelemetryRow
                   key={event.id}
                   event={event}
                   guardLabel={attributionLabel(event.contractId, chipSources)}
                   mark={eventMarks.markFor(event)}
                   onMark={applyMark}
+                  bookmarked={bookmarkedIds.has(event.id)}
+                  onBookmark={onToggleBookmark}
                 />
               ))}
+              {virtual.virtualized && virtual.bottomSpacerHeight > 0 && (
+                <tr aria-hidden="true" className="virtual-spacer">
+                  <td
+                    colSpan={7}
+                    style={{ height: virtual.bottomSpacerHeight, padding: 0, border: 0 }}
+                  />
+                </tr>
+              )}
             </tbody>
           </table>
+          {virtual.virtualized && (
+            <p className="tiny muted" data-testid="feed-virtualized-note">
+              Showing rows {virtual.startIndex + 1}–{virtual.endIndex} of {rows.length} to keep the
+              feed responsive. Exports, counts and bookmarks still cover every matching event.
+            </p>
+          )}
         </div>
+      )}
+
+      {/*
+        The investigation timeline (#489): the bookmarks across every saved
+        guard, in one sequence, without touching the query above. It is rendered
+        from the bookmark records rather than from the table because the rows
+        they were taken from are usually gone — the feed holds a window, and a
+        filter or a stopped watch replaces what is in it. The link to a row is
+        therefore a fact checked per item, not an assumption.
+      */}
+      {timeline.length > 0 ? (
+        <section
+          className="notice"
+          aria-label="Investigation timeline"
+          data-testid="investigation-timeline"
+        >
+          <strong>Investigation timeline — {timeline.length} bookmarked</strong>
+          <ol className="tiny" style={{ marginTop: 6 }}>
+            {timeline.map((item) => (
+              <TimelineEntry
+                key={`${item.record.guard}/${item.record.eventId}`}
+                item={item}
+                guardLabel={attributionLabel(item.record.guard, chipSources)}
+                onRemove={onRemoveBookmark}
+                onJump={followAnchor}
+              />
+            ))}
+          </ol>
+          <span className="tiny muted">
+            Ordered by ledger close time where the event has one; a diagnostic row carries no chain
+            time, so those are placed by when this console observed them and labelled as such, and
+            anything with neither is listed last. Bookmarks are stored in this browser only, per
+            guard and network, and go away with the guard.
+          </span>
+        </section>
+      ) : (
+        <p className="tiny muted" style={{ marginTop: 8 }}>
+          Bookmark a row to keep it in an investigation timeline — one ordered sequence across every
+          guard you have saved, which survives the row leaving this table.
+        </p>
       )}
 
       <p className="tiny muted" style={{ marginTop: 8 }}>
@@ -983,6 +1404,8 @@ const TelemetryRow = memo(function TelemetryRow({
   guardLabel,
   mark,
   onMark,
+  bookmarked,
+  onBookmark,
 }: {
   event: TelemetryEvent;
   /** The registry label for this row's guard, resolved by the caller. */
@@ -991,6 +1414,9 @@ const TelemetryRow = memo(function TelemetryRow({
   mark: EventMark | null;
   /** Apply one half of the mark; returns a rejection's wording, or `null`. */
   onMark: (event: GuardEvent, patch: MarkPatch, kind: MarkKind) => string | null;
+  /** Whether this row is in the investigation timeline (#489). */
+  bookmarked: boolean;
+  onBookmark: (event: TelemetryEvent) => void;
 }) {
   // The note editor is row-local on purpose: a draft belongs to the row being
   // annotated, it must not survive a remount of a different row, and lifting it
@@ -1020,6 +1446,11 @@ const TelemetryRow = memo(function TelemetryRow({
   }
 
   const severity = severityFor(event);
+  // Per-field provenance for this row: which displayed values are chain bytes,
+  // which are the SDK's decoding, and which are missing. Cheap and pure (see
+  // `decodeProvenance.ts`), so it is computed rather than threaded through the
+  // provider — the row is already memoised on its event.
+  const provenance = provenanceForEvent(event);
   const iso = event.ledgerClosedAt ?? event.observedAt ?? null;
   // Derived from the row's own event, so the permalink costs no new prop and the
   // memoisation above stays exactly as it was. Null for a refusal and for a row the
@@ -1034,18 +1465,60 @@ const TelemetryRow = memo(function TelemetryRow({
   // by this operator's zone or by DST; invalid timestamps yield null and the
   // cell falls back to the relative time plus `—`.
   const timestamp = formatEventTimestamp(iso);
+  // The row's context in words, so the action menu's name says which row it is for.
+  const rowContext = [
+    labelFor(event),
+    event.decision ? event.decision.result : null,
+    event.ledger ? `ledger ${event.ledger}` : null,
+  ]
+    .filter(Boolean)
+    .join(", ");
   // Whether this row can hold a mark at all: no emitting contract, or a diagnostic
   // that arrived without the SDK's content-hashed id, and there is nothing to key
   // one on (`eventIdentityOf` is what the store itself refuses on).
   const rowIdentity = eventIdentityOf(event);
   return (
-    <tr className={`severity-${severity}`} data-severity={severity} data-stream={event.source}>
+    <tr
+      id={rowAnchorId(event.id)}
+      tabIndex={-1}
+      className={`severity-${severity}`}
+      data-severity={severity}
+      data-stream={event.source}
+    >
       <td data-label="Event">
         {/* The severity tier is already colour-coded by the row class; this is the
             same fact as text, so reduced-motion or monochrome reading keeps it. */}
         <span className="visually-hidden">Severity: {severity}. </span>
         <div>{labelFor(event)}</div>
         <div className="tiny muted mono">{describeGuardEvent(event)}</div>
+        {/* One line, because this is an operations table: the label above is the
+            SDK's interpretation, not a chain value, and the title names the
+            fields that are missing rather than leaving them to render as text. */}
+        <div
+          className="tiny muted"
+          data-testid="event-decode-provenance"
+          title={describeUnknownFields(provenance)}
+        >
+          {summarizeProvenance(provenance)}
+        </div>
+        {/* #489: the row is where the bookmark is taken, because the row is what
+            the operator is looking at when they decide this event matters. */}
+        <div style={{ marginTop: 2 }}>
+          <button
+            type="button"
+            className={`pill${bookmarked ? " ok" : ""}`}
+            aria-pressed={bookmarked}
+            data-testid="feed-bookmark"
+            onClick={() => onBookmark(event)}
+            title={
+              bookmarked
+                ? "Take this row out of the investigation timeline"
+                : "Keep this row in the investigation timeline"
+            }
+          >
+            {bookmarked ? "bookmarked" : "bookmark"}
+          </button>
+        </div>
         {permalink !== null && (
           <a
             className="tiny"
@@ -1149,7 +1622,10 @@ const TelemetryRow = memo(function TelemetryRow({
       <td data-label="Decision">
         {event.decision ? (
           event.decision.result === "blocked" ? (
-            <span className="pill danger">{event.decision.reason ?? "blocked"}</span>
+            // A missing reason is not the reason. The old `?? "blocked"` put a
+            // word shaped like a reason code in the badge, so a refusal with no
+            // decoded reason read as if it had been explained.
+            <span className="pill danger">{event.decision.reason ?? "reason unknown"}</span>
           ) : (
             <span className="pill ok">allowed</span>
           )
@@ -1200,9 +1676,107 @@ const TelemetryRow = memo(function TelemetryRow({
           <span className="tiny muted">none — never broadcast</span>
         )}
       </td>
+      <td data-label="Actions">
+        <EventRowMenu
+          rowLabel={rowContext}
+          contractId={event.contractId ?? null}
+          transactionHash={event.transactionHash ?? null}
+          details={[
+            { label: "Event", value: describeGuardEvent(event) },
+            { label: "Source", value: event.source },
+            { label: "Contract", value: event.contractId ?? "unknown" },
+            { label: "Ledger", value: event.ledger ? String(event.ledger) : "none" },
+            { label: "Transaction", value: event.transactionHash ?? "none, never broadcast" },
+          ]}
+        />
+      </td>
     </tr>
   );
 });
+
+/**
+ * One item in the investigation timeline (#489).
+ *
+ * Everything here is read from the bookmark record rather than from the table,
+ * because the row it came from is usually gone by the time the timeline is
+ * open. The two things the record cannot know are answered by the caller and by
+ * the ordering: which guard this belongs to, and what placed it in the sequence.
+ * An item whose row is on screen links to it; one whose row is not says so and
+ * offers the way out, because a bookmark you cannot reach is also a bookmark you
+ * cannot un-bookmark by pressing its row.
+ */
+function TimelineEntry({
+  item,
+  guardLabel,
+  onRemove,
+  onJump,
+}: {
+  item: TimelineItem;
+  guardLabel: string | null;
+  onRemove: (record: BookmarkRecord) => void;
+  onJump: (anchorId: string) => void;
+}) {
+  const { record } = item;
+  // The instant shown is the one that placed the item, so the wording and the
+  // time under it cannot disagree.
+  const stamp =
+    item.ordering === "ledger"
+      ? record.ledgerClosedAt
+      : item.ordering === "observed"
+        ? record.observedAt
+        : null;
+  return (
+    <li data-testid="timeline-item" data-ordering={item.ordering} data-stream={record.source}>
+      <span className="mono">{labelFor(record)}</span> <span className="muted">{guardLabel}</span>{" "}
+      <span className={`pill${record.source === "diagnostic" ? " warn" : ""}`}>
+        {record.source}
+      </span>{" "}
+      {record.decision !== null && (
+        <span className={`pill${record.decision === "blocked" ? " danger" : " ok"}`}>
+          {record.reason ?? record.decision}
+        </span>
+      )}{" "}
+      <span className="muted">
+        {stamp !== null ? <TimeAgo iso={stamp} /> : "no time recorded"} ·{" "}
+        {ORDERING_LABELS[item.ordering]}
+      </span>{" "}
+      {item.rowPresent ? (
+        <a
+          href={`#${item.anchorId}`}
+          data-testid="timeline-source-link"
+          onClick={(event) => {
+            event.preventDefault();
+            onJump(item.anchorId);
+          }}
+        >
+          source row
+        </a>
+      ) : (
+        <>
+          <span className="muted">its row is not in this table</span>{" "}
+          <button type="button" data-testid="timeline-remove" onClick={() => onRemove(record)}>
+            remove bookmark
+          </button>
+        </>
+      )}
+    </li>
+  );
+}
+
+/**
+ * Follow a timeline item to the row it came from.
+ *
+ * Handled rather than left to the browser's fragment matching because the anchor
+ * is percent-encoded (see `rowAnchorId`) and a fragment is decoded before it is
+ * looked up, so `#row-ledger%3A…` would search for an id of `row-ledger:A…` and
+ * find nothing. `getElementById` compares the literal attribute. The row is
+ * focused as well as scrolled: an item that moves the viewport without moving
+ * the reader's place in the page leaves them somewhere they did not ask to be.
+ */
+function focusRow(row: HTMLElement): void {
+  row.scrollIntoView({ block: "center" });
+  row.focus({ preventScroll: true });
+}
 
 const feedHead = (
   <thead>
@@ -1213,11 +1787,12 @@ const feedHead = (
       <th scope="col">Source</th>
       <th scope="col">Time</th>
       <th scope="col">Transaction</th>
+      <th scope="col">Actions</th>
     </tr>
   </thead>
 );
 
-function labelFor(event: GuardEvent): string {
+function labelFor(event: Pick<GuardEvent, "kind" | "topic">): string {
   switch (event.kind) {
     case "auth_checked":
       return "Authorization decision";
@@ -1234,6 +1809,9 @@ function labelFor(event: GuardEvent): string {
     case "policy_revoked":
       return "Policy revoked";
     default:
-      return event.topic;
+      // There is no decoded label for this topic, so the row shows the symbol
+      // the chain carried — and marks it as the symbol. A bare string in a
+      // column of labels reads like a label the decoder chose.
+      return `${event.topic} (raw topic)`;
   }
 }

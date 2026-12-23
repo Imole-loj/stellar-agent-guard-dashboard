@@ -1,12 +1,41 @@
 "use client";
 
-import React, { useEffect, useState, useRef, useMemo } from "react";
+import React, { memo, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useGuard } from "./GuardProvider.tsx";
-import { fuzzyMatch, type CommandAction } from "../lib/guard/commands.ts";
+import {
+  fuzzyMatchNormalized,
+  normalizeCommandText,
+  type CommandAction,
+} from "../lib/guard/commands.ts";
 import { useAnnounce } from "../lib/guard/useAnnounce.ts";
+import { helpHref } from "../lib/guard/helpLinks.ts";
 
-export function CommandPaletteInner({
+// Commands that depend on no props are created once for the module instead of
+// on every query change.
+const DOC_COMMANDS: readonly CommandAction[] = [
+  {
+    id: "doc-spec",
+    name: "View Documentation",
+    category: "Docs",
+    action: () => window.open("https://github.com/aigbagbobila/stellar-agent-guard-sdk", "_blank"),
+  },
+  {
+    id: "doc-keyboard",
+    name: "Keyboard & Screen-Reader Guide",
+    category: "Docs",
+    action: () => window.open(helpHref("keyboard"), "_blank", "noopener,noreferrer"),
+  },
+];
+
+const NO_COMMANDS: readonly CommandAction[] = [];
+
+interface SearchableCommand {
+  command: CommandAction;
+  normalizedName: string;
+}
+
+function CommandPaletteInnerImpl({
   router,
   guard,
   instances,
@@ -22,6 +51,10 @@ export function CommandPaletteInner({
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLUListElement>(null);
+  // The control that held focus when the palette opened. Closing the palette
+  // (Escape, Ctrl/Cmd+K again, a backdrop click, or running a command) returns
+  // focus there, so a keyboard user is not dropped at the top of the page.
+  const returnFocusRef = useRef<HTMLElement | null>(null);
   const announce = useAnnounce();
 
   useEffect(() => {
@@ -36,16 +69,27 @@ export function CommandPaletteInner({
   }, []);
 
   useEffect(() => {
-    if (open) {
-      inputRef.current?.focus();
-      // eslint-disable-next-line react-hooks/set-state-in-effect
-      setQuery("");
-      setActiveIndex(0);
-    }
+    if (!open) return;
+    const active = document.activeElement as HTMLElement | null;
+    returnFocusRef.current = active && active !== document.body ? active : null;
+    inputRef.current?.focus();
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setQuery("");
+    setActiveIndex(0);
+    return () => {
+      const target = returnFocusRef.current;
+      returnFocusRef.current = null;
+      // A command may have navigated or re-rendered the page; only a control
+      // still in the document can take focus back.
+      if (target?.isConnected) target.focus();
+    };
   }, [open]);
 
-  const commands = useMemo(() => {
-    const cmds: CommandAction[] = [
+  // Each group is memoized on only the values it uses, so typing in the search
+  // box (which changes `query` on every keystroke) reuses these arrays and the
+  // command objects instead of rebuilding the full list.
+  const navigationCommands = useMemo<CommandAction[]>(
+    () => [
       {
         id: "nav-console",
         name: "Go to Console",
@@ -58,48 +102,68 @@ export function CommandPaletteInner({
         category: "Navigation",
         action: () => router.push("/configure"),
       },
-      {
-        id: "doc-spec",
-        name: "View Documentation",
-        category: "Docs",
-        action: () =>
-          window.open("https://github.com/aigbagbobila/stellar-agent-guard-sdk", "_blank"),
-      },
-    ];
+    ],
+    [router],
+  );
 
-    if (guard) {
-      cmds.push({
+  const guardCommands = useMemo<CommandAction[]>(() => {
+    if (!guard) return [];
+    return [
+      {
         id: "act-copy",
         name: "Copy Guard Address",
         category: "Actions",
         action: () => navigator.clipboard.writeText(guard),
-      });
-      cmds.push({
+      },
+      {
         id: "act-freeze",
         name: "Trigger Emergency Freeze",
         category: "Actions",
         action: () => alert("Emergency freeze triggered"),
-      });
-    }
+      },
+    ];
+  }, [guard]);
 
-    instances.forEach((inst) => {
-      cmds.push({
+  const guardSwitchCommands = useMemo<CommandAction[]>(
+    () =>
+      instances.map((inst) => ({
         id: `guard-${inst.guard}`,
         name: `Switch to ${inst.label} (${inst.guard.slice(0, 6)}...)`,
         category: "Guard",
         action: () => selectGuard(inst.guard),
-      });
-    });
+      })),
+    [instances, selectGuard],
+  );
 
-    return cmds.filter((c) => fuzzyMatch(query, c.name));
-  }, [query, router, guard, instances, selectGuard]);
+  const allCommands = useMemo<CommandAction[]>(() => {
+    if (guardSwitchCommands.length === 0 && guardCommands.length === 0) {
+      return [...navigationCommands, ...DOC_COMMANDS];
+    }
+    return [...navigationCommands, ...DOC_COMMANDS, ...guardCommands, ...guardSwitchCommands];
+  }, [navigationCommands, guardCommands, guardSwitchCommands]);
+
+  // Lowercasing and whitespace stripping happen once per command list, not once
+  // per command per keystroke. While the palette is closed the list is not built.
+  const searchableCommands = useMemo<SearchableCommand[]>(
+    () =>
+      allCommands.map((command) => ({
+        command,
+        normalizedName: normalizeCommandText(command.name),
+      })),
+    [allCommands],
+  );
+
+  const commands = useMemo<readonly CommandAction[]>(() => {
+    if (!open) return NO_COMMANDS;
+    if (!query) return allCommands;
+    const normalizedQuery = normalizeCommandText(query);
+    return searchableCommands
+      .filter((entry) => fuzzyMatchNormalized(normalizedQuery, entry.normalizedName))
+      .map((entry) => entry.command);
+  }, [open, allCommands, query, searchableCommands]);
+
   const selectedIndex =
     commands.length === 0 ? -1 : Math.min(Math.max(activeIndex, 0), commands.length - 1);
-
-  useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    setActiveIndex(0);
-  }, [query, commands.length]);
 
   useEffect(() => {
     if (!open) return;
@@ -112,6 +176,13 @@ export function CommandPaletteInner({
     }, 300);
     return () => window.clearTimeout(timeout);
   }, [announce, commands.length, open]);
+
+  const handleQueryChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    setQuery(e.target.value);
+    // Reset the highlight in the same update as the new query, so filtering
+    // does not trigger a second render through an effect.
+    setActiveIndex(0);
+  };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === "Escape") {
@@ -133,11 +204,11 @@ export function CommandPaletteInner({
   };
 
   useEffect(() => {
-    const activeEl = listRef.current?.children[selectedIndex] as HTMLElement;
-    if (activeEl) {
-      activeEl.scrollIntoView({ block: "nearest" });
-    }
-  }, [selectedIndex]);
+    if (!open) return;
+    const activeEl = listRef.current?.children[selectedIndex] as HTMLElement | undefined;
+    // scrollIntoView is absent in some test DOMs; calling it is best effort.
+    activeEl?.scrollIntoView?.({ block: "nearest" });
+  }, [selectedIndex, open]);
 
   if (!open) return null;
 
@@ -145,6 +216,9 @@ export function CommandPaletteInner({
     <div className="modal-backdrop" onClick={() => setOpen(false)}>
       <div
         className="modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Command palette"
         style={{ padding: 0, marginTop: "10vh", alignSelf: "flex-start", maxWidth: "600px" }}
         onClick={(e) => e.stopPropagation()}
       >
@@ -152,7 +226,7 @@ export function CommandPaletteInner({
           <input
             ref={inputRef}
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={handleQueryChange}
             onKeyDown={handleKeyDown}
             placeholder="Search commands..."
             role="combobox"
@@ -230,6 +304,10 @@ export function CommandPaletteInner({
     </div>
   );
 }
+
+// Memoized so a parent re-render with the same props does not re-render the
+// palette and rebuild its command index.
+export const CommandPaletteInner = memo(CommandPaletteInnerImpl);
 
 export function CommandPalette() {
   const router = useRouter();

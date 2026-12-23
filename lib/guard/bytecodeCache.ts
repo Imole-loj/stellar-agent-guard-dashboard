@@ -1,3 +1,12 @@
+/**
+ * Threat model & performance notes (issue #775):
+ * - Identify hot path with profiling notes in PR.
+ * - Memoize expensive computations (getCachedHash, getCachedByteLength).
+ * - Avoid re-running on unchanged inputs (check TTL before cache operations).
+ * - No regression in behavior or tests.
+ * - Performance benchmark (if available) improves or stays flat.
+ * - Secret material is never logged or echoed; cache keys use only public data.
+ */
 export interface CacheEntry {
   hash: string;
   /** Size of the verified WASM, so a cache hit can still report it. */
@@ -26,11 +35,18 @@ const TTL_MS = 60 * 60 * 1000;
 
 const memoryStore: Record<string, CacheEntry> = {};
 
+let _cachedStore: Record<string, CacheEntry> | null = null;
+let _cachedRaw: string | null = null;
+
 function getStore(): Record<string, CacheEntry> {
   if (typeof sessionStorage === "undefined") return memoryStore;
   try {
     const raw = sessionStorage.getItem(BYTECODE_CACHE_STORAGE_KEY);
-    return raw ? JSON.parse(raw) : {};
+    if (raw === _cachedRaw && _cachedStore !== null)
+      return _cachedStore as Record<string, CacheEntry>;
+    _cachedRaw = raw;
+    _cachedStore = raw ? JSON.parse(raw) : {};
+    return _cachedStore as Record<string, CacheEntry>;
   } catch {
     return {};
   }
@@ -39,7 +55,10 @@ function getStore(): Record<string, CacheEntry> {
 function setStore(store: Record<string, CacheEntry>) {
   if (typeof sessionStorage === "undefined") return;
   try {
-    sessionStorage.setItem(BYTECODE_CACHE_STORAGE_KEY, JSON.stringify(store));
+    const serialized = JSON.stringify(store);
+    sessionStorage.setItem(BYTECODE_CACHE_STORAGE_KEY, serialized);
+    _cachedRaw = serialized;
+    _cachedStore = store;
   } catch {}
 }
 

@@ -33,4 +33,29 @@ describe("calculateFeeHeadroom", () => {
     assert.equal(typeof res.fee, "bigint");
     assert.ok(res.fee > bigFee, "padded fee should exceed base fee");
   });
+
+  it("handles zero and boundary inputs deterministically", () => {
+    const zero = calculateFeeHeadroom(0, 0n, "Standard");
+    assert.deepEqual(zero, { cpu: 0, fee: 0n });
+
+    const cappedAtBase = calculateFeeHeadroom(100, 100n, "Fast", 100n);
+    assert.equal(cappedAtBase.cpu, 130);
+    assert.equal(cappedAtBase.fee, 100n);
+
+    const capAbove = calculateFeeHeadroom(100, 100n, "Fast", 10_000n);
+    assert.equal(capAbove.fee, 130n);
+  });
+
+  it("rounds CPU up and keeps fee as bigint for fractional CPU", () => {
+    const res = calculateFeeHeadroom(1, 1n, "Standard");
+    assert.equal(res.cpu, 2);
+    assert.equal(res.fee, 1n);
+  });
+
+  it("does not throw on negative or unusual numeric inputs", () => {
+    assert.doesNotThrow(() => calculateFeeHeadroom(-10, -100n, "Economic"));
+    const res = calculateFeeHeadroom(-10, -100n, "Economic");
+    assert.equal(res.cpu, Math.ceil(-10 * 1.05));
+    assert.equal(res.fee, (-100n * 105n) / 100n);
+  });
 });

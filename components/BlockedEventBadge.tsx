@@ -20,11 +20,15 @@
  * taken from the rendered rows would be a number the operator cannot reconcile.
  */
 
-import { useEffect, useMemo, useSyncExternalStore } from "react";
+import { memo, useEffect, useMemo, useSyncExternalStore } from "react";
 import { blockedBatchMessage, createBlockedBatchAnnouncer } from "../lib/guard/blockedEvents.ts";
 import type { TelemetryEvent } from "../lib/guard/telemetry.ts";
 
-export function BlockedEventBadge({ events }: { events: readonly TelemetryEvent[] }) {
+export const BlockedEventBadge = memo(function BlockedEventBadge({
+  events,
+}: {
+  events: readonly TelemetryEvent[];
+}) {
   // One announcer for the panel's lifetime: rebuilding it would empty the
   // remembered identities and re-count every event in the feed.
   const announcer = useMemo(() => createBlockedBatchAnnouncer(), []);
@@ -49,4 +53,4 @@ export function BlockedEventBadge({ events }: { events: readonly TelemetryEvent[
       {blockedBatchMessage(pending)}
     </span>
   );
-}
+});

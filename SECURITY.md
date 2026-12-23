@@ -35,19 +35,21 @@ Browser storage is local to the origin and is not an authorization boundary.
 Same-origin script execution can read or alter it. The current storage inventory
 is maintained in [`STORAGE_INVENTORY`](./lib/guard/storageInventory.ts):
 
-| Storage area     | Keys / key patterns                                                                                                                                                                           | Stored data                                                            |
-| ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
-| `localStorage`   | `stellar-agent-guard-dashboard.instances.v2.{network}`, `stellar-agent-guard-dashboard.instances.v1`                                                                                          | Current and legacy saved public guard addresses and labels             |
-| `localStorage`   | `stellar-agent-guard-dashboard.addressBook.v1`                                                                                                                                                | Contact labels and public Stellar addresses                            |
-| `localStorage`   | `stellar-agent-guard-dashboard.txHistory.v1`                                                                                                                                                  | Browser-recorded transaction hashes, operations, outcomes, and fees    |
-| `localStorage`   | `stellar-agent-guard-dashboard.layout.v1`, `stellar-agent-guard-dashboard.namedLayouts.v1`, `stellar-agent-guard-dashboard.fleet-view.v1`                                                     | Dashboard layout and fleet-view preferences                            |
-| `localStorage`   | `stellar-agent-guard-dashboard.idleTimeout.v1`, `stellar-agent-guard-dashboard.alerts.v1`, `stellar-agent-guard-dashboard.walletProvider.v1`, `stellar-agent-guard-dashboard.setup-wizard.v1` | Idle timeout, alert, preferred-wallet, and setup-checklist preferences |
-| `localStorage`   | `stellar-agent-guard-dashboard.scoped.v1.{base}.{network}.{guard}` where `base` is `feedFilter`, `policyDraft` or `eventMarks`                                                                | Per-guard feed filters, policy drafts and operator marks               |
-| `localStorage`   | `stellar-agent-guard-dashboard.webhooks.v1`                                                                                                                                                   | User-configured webhook destinations and event preferences             |
-| `localStorage`   | `stellar-agent-guard-dashboard.tab-sync.v1`                                                                                                                                                   | Short-lived cross-tab event transport                                  |
-| `localStorage`   | `theme`, `sidebar-collapsed`, `display-density`                                                                                                                                               | Presentation preferences                                               |
-| `localStorage`   | `privacy-mask`                                                                                                                                                                                | Opt-in masking of amounts and addresses in the UI                      |
-| `sessionStorage` | `stellar_bytecode_hash_cache`                                                                                                                                                                 | Session-only bytecode hash cache                                       |
+| Storage area     | Keys / key patterns                                                                                                                                                                           | Stored data                                                                                          |
+| ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `localStorage`   | `stellar-agent-guard-dashboard.instances.v2.{network}`, `stellar-agent-guard-dashboard.instances.v1`                                                                                          | Current and legacy saved public guard addresses and labels                                           |
+| `localStorage`   | `stellar-agent-guard-dashboard.addressBook.v1`                                                                                                                                                | Contact labels and public Stellar addresses                                                          |
+| `localStorage`   | `stellar-agent-guard-dashboard.txHistory.v1`                                                                                                                                                  | Browser-recorded transaction hashes, operations, outcomes, and fees                                  |
+| `localStorage`   | `stellar-agent-guard-dashboard.layout.v1`, `stellar-agent-guard-dashboard.namedLayouts.v1`, `stellar-agent-guard-dashboard.fleet-view.v1`, `stellar-agent-guard-dashboard.fleet-columns.v1`   | Dashboard layout, named layouts, fleet view and fleet column preferences                             |
+| `localStorage`   | `stellar-agent-guard-dashboard.idleTimeout.v1`, `stellar-agent-guard-dashboard.alerts.v1`, `stellar-agent-guard-dashboard.walletProvider.v1`, `stellar-agent-guard-dashboard.setup-wizard.v1` | Idle timeout, alert, preferred-wallet, and setup-checklist preferences                               |
+| `localStorage`   | `stellar-agent-guard-dashboard.alertDedupe.v1`                                                                                                                                                | Bounded local-alert de-duplication identities (the event identities this tab has already alerted on) |
+| `localStorage`   | `stellar-agent-guard-dashboard.fleet-tags.v1`, `stellar-agent-guard-dashboard.fleet-display-names.v1`                                                                                         | Operator-entered fleet tags and preferred local display names per guard                              |
+| `localStorage`   | `stellar-agent-guard-dashboard.scoped.v1.{base}.{network}.{guard}` where `base` is `feedFilter`, `policyDraft`, `eventMarks` or `bookmarks`                                                   | Per-guard feed filters, policy drafts, operator marks and investigation-timeline bookmarks           |
+| `localStorage`   | `stellar-agent-guard-dashboard.webhooks.v1`                                                                                                                                                   | User-configured webhook destinations and event preferences                                           |
+| `localStorage`   | `stellar-agent-guard-dashboard.tab-sync.v1`                                                                                                                                                   | Short-lived cross-tab event transport                                                                |
+| `localStorage`   | `theme`, `sidebar-collapsed`, `display-density`                                                                                                                                               | Presentation preferences                                                                             |
+| `localStorage`   | `privacy-mask`                                                                                                                                                                                | Opt-in masking of amounts and addresses in the UI                                                    |
+| `sessionStorage` | `stellar_bytecode_hash_cache`                                                                                                                                                                 | Session-only bytecode hash cache                                                                     |
 
 **Reset scope.** The console offers category-level resets from the storage
 explorer, and the categories are not interchangeable. The presentation reset
@@ -68,11 +70,48 @@ Soroban RPC endpoint is not a local-storage key; it is supplied through the
 dashboard's build configuration. None of these browser values should be treated
 as trusted authorization state or as a substitute for on-chain enforcement.
 
-Operator notes on telemetry rows are the one free-text field this console
+Operator notes on telemetry rows are the one broad free-text field this console
 persists, so they are checked before the write: `lib/guard/eventMarks.ts`
 refuses a note containing a string shaped like a Stellar secret key and reports
 the refusal without echoing the text back, and the notes that are stored stay in
-a side map that no export, transaction or webhook path is handed.
+a side map that no export, transaction or webhook path is handed. Labels in the
+address book, saved guards and registry imports go through `lib/guard/inputSanitizer.ts`,
+which refuses control, format, invisible and right-to-left override characters so a
+displayed label cannot silently differ from the stored value.
+
+### Sensitive input, redaction and read-only guarantees
+
+- **Secret keys are refused at the field.** `installSecretKeyGuard()` in
+  `lib/guard/inputSanitizer.ts` listens for `paste`, `input` and `change` on text
+  fields, cancels a secret-shaped paste before it enters the field, clears any
+  value that slips in, and raises a visible security alert. The dashboard never
+  asks for a secret key or seed phrase, and it holds no key material.
+- **Diagnostics are redacted before display.** `redactDiagnosticText()`
+  (`lib/rpc/timeouts.ts`) and `redactDiagnostics()` (`lib/guard/inputSanitizer.ts`)
+  strip Stellar secret-seed shapes, URL userinfo, credential query parameters,
+  bearer tokens and secret-bearing JSON fields while keeping public `G…`/`C…`
+  addresses, transaction hashes and error codes intact. Read failures and RPC
+  probe failures pass through these helpers.
+- **Guard addresses are verified before use.** `lib/guard/registry.ts` checks the
+  `C…` StrKey shape and checksum and then reads the contract's `status()` before an
+  address is saved or shown as a guard. Invalid or unreachable addresses are
+  refused and nothing is persisted.
+- **Observer sessions are read-only.** With no wallet connected, every write
+  control renders disabled with the reason from `lib/guard/observerMode.ts`, and
+  the signing path itself has no wallet to sign with. Reads keep working through
+  the documented read-only source-account fallback.
+- **Stale provider callbacks are dropped.** `lib/guard/walletSession.ts` stamps
+  every connect attempt and invalidates earlier ones on disconnect or a newer
+  attempt, so a late extension answer cannot re-enable a session the operator
+  left.
+- **Webhook URLs are validated before storage or sending.**
+  `validateWebhookUrl()` in `lib/guard/webhookDispatcher.ts` requires `https://`
+  (plain `http://` only on localhost), refuses embedded credentials and refuses
+  secret-bearing query parameters before a destination is saved.
+- **Offline state is passive and local.** `lib/guard/online.ts` derives
+  connectivity from `navigator.onLine` and its events; offline detection does not
+  probe an RPC endpoint, and the offline notice does not display endpoint paths,
+  query strings or credentials.
 
 ## Reporting a Vulnerability
 

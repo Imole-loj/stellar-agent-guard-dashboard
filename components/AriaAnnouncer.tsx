@@ -13,10 +13,18 @@
  * two ticks on purpose: setting the same text twice in one tick produces no
  * DOM mutation a screen reader would notice, which would silently drop a
  * legitimate repeat announcement (e.g. two confirmations on the same ledger).
+ *
+ * Render cost (#759): the component subscribes to the queue *head*, not the
+ * whole array. `useSyncExternalStore` compares the head object with `Object.is`,
+ * so appending a second announcement while the first is still being spoken
+ * does not re-render the announcer; the head changes only when a message is
+ * shifted or the queue was empty. The effect still drains every queued message
+ * in order.
  */
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useSyncExternalStore } from "react";
 import {
+  pendingAnnouncements,
   shiftAnnouncement,
   subscribeAnnouncements,
   type Announcement,
@@ -28,15 +36,26 @@ const SPEAK_DELAY_MS = 60;
 /** Gap between messages, so each lands as its own utterance. */
 const SPEAK_GAP_MS = 400;
 
+/** Subscribe to queue changes; the snapshot selector below ignores non-head churn. */
+function subscribeHead(onStoreChange: () => void): () => void {
+  return subscribeAnnouncements(() => onStoreChange());
+}
+
+/** The announcement currently being spoken, or null when the queue is empty. */
+function getHeadSnapshot(): Announcement | null {
+  return pendingAnnouncements()[0] ?? null;
+}
+
+function getServerHeadSnapshot(): Announcement | null {
+  return null;
+}
+
 export function AriaAnnouncer() {
   const politeRef = useRef<HTMLDivElement>(null);
   const assertiveRef = useRef<HTMLDivElement>(null);
-  const [queue, setQueue] = useState<Announcement[]>([]);
+  const current =
+    useSyncExternalStore(subscribeHead, getHeadSnapshot, getServerHeadSnapshot) ?? undefined;
 
-  // Subscribing flushes any backlog that accumulated before mount.
-  useEffect(() => subscribeAnnouncements(setQueue), []);
-
-  const current = queue[0];
   useEffect(() => {
     if (current === undefined) return;
     const region = current.priority === "assertive" ? assertiveRef.current : politeRef.current;

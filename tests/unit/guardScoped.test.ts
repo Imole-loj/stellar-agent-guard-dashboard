@@ -9,6 +9,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  SCOPED_NETWORK,
   SCOPED_STORAGE_BASES,
   SCOPED_STORAGE_PREFIX,
   bindToScope,
@@ -283,5 +284,82 @@ describe("runScopedWrite: an approval is only ever spent on the guard it was mad
       }),
       /wallet closed/,
     );
+  });
+});
+
+// ── Edge cases, boundary values and error paths ────────────────────────────
+
+describe("edge cases and storage failures", () => {
+  it("scopes to this build's network when no network is supplied", () => {
+    assert.equal(guardScope(GUARD_A).network, SCOPED_NETWORK);
+    assert.equal(guardScope(GUARD_A, "mainnet").network, "mainnet");
+  });
+
+  it("handles empty strings as ordinary, deterministic key parts", () => {
+    const key = scopedStorageKey("", "", "");
+    assert.equal(key, `${SCOPED_STORAGE_PREFIX}...`);
+    const storage = memoryStorage();
+    saveScopedValue("", "", "", "empty", { storage });
+    assert.equal(loadScopedValue("", "", "", { storage }), "empty");
+    clearScopedValue("", "", "", { storage });
+    assert.equal(loadScopedValue("", "", "", { storage }), null);
+  });
+
+  it("treats a missing or empty stored string as absent", () => {
+    const storage = memoryStorage({ [scopedStorageKey("feedFilter", "testnet", GUARD_A)]: "" });
+    assert.equal(loadScopedValue("feedFilter", "testnet", GUARD_A, { storage }), null);
+    assert.equal(loadScopedValue("policyDraft", "testnet", GUARD_A, { storage }), null);
+  });
+
+  it("reads as null when storage.getItem throws", () => {
+    const storage: StorageLike = {
+      getItem: () => {
+        throw new Error("denied");
+      },
+      setItem: () => {},
+    };
+    assert.equal(loadScopedValue("feedFilter", "testnet", GUARD_A, { storage }), null);
+  });
+
+  it("does not throw when storage.setItem or removeItem throws", () => {
+    const storage: StorageLike = {
+      getItem: () => null,
+      setItem: () => {
+        throw new Error("quota");
+      },
+      removeItem: () => {
+        throw new Error("denied");
+      },
+    };
+    assert.doesNotThrow(() => saveScopedValue("feedFilter", "testnet", GUARD_A, 1, { storage }));
+    assert.doesNotThrow(() => clearScopedValue("feedFilter", "testnet", GUARD_A, { storage }));
+    assert.doesNotThrow(() => clearGuardScopedState("testnet", GUARD_A, { storage }));
+  });
+
+  it("falls back to clearing with setItem when removeItem is unavailable", () => {
+    const data = new Map<string, string>([
+      [scopedStorageKey("feedFilter", "testnet", GUARD_A), JSON.stringify("x")],
+    ]);
+    const storage: StorageLike = {
+      getItem: (key) => (data.has(key) ? (data.get(key) as string) : null),
+      setItem: (key, value) => {
+        data.set(key, value);
+      },
+    };
+    clearScopedValue("feedFilter", "testnet", GUARD_A, { storage });
+    assert.equal(data.get(scopedStorageKey("feedFilter", "testnet", GUARD_A)), "");
+    assert.equal(loadScopedValue("feedFilter", "testnet", GUARD_A, { storage }), null);
+  });
+
+  it("is inert when no storage is available by default", () => {
+    assert.doesNotThrow(() => saveScopedValue("feedFilter", "testnet", GUARD_A, 1));
+    assert.equal(loadScopedValue("feedFilter", "testnet", GUARD_A), null);
+    assert.doesNotThrow(() => clearGuardScopedState("testnet", GUARD_A));
+  });
+
+  it("keeps a bound falsy value distinct from an absent one", () => {
+    const held = bindToScope(guardScope(GUARD_A, "testnet"), 0);
+    assert.equal(valueInScope(held, guardScope(GUARD_A, "testnet")), 0);
+    assert.equal(valueInScope(undefined, guardScope(GUARD_A, "testnet")), null);
   });
 });

@@ -69,8 +69,11 @@ export function countNewBlockedEvents(
 ): number {
   let count = 0;
   for (const event of events) {
+    // eventKey() includes the decision result, so a non-blocked event can never
+    // collide with a blocked one; skip hashing it on this read-only count (#774).
+    if (event.decision?.result !== "blocked") continue;
     if (seen.has(eventKey(event))) continue;
-    if (event.decision?.result === "blocked") count += 1;
+    count += 1;
   }
   return count;
 }
@@ -150,10 +153,8 @@ export function createBlockedBatchAnnouncer(
     for (const listener of [...listeners]) listener();
   }
 
-  function remember(event: TelemetryEvent): void {
-    const key = eventKey(event);
-    if (seen.has(key)) return;
-    seen.add(key);
+  /** Trim the oldest identities in one pass after a batch has been remembered. */
+  function trimSeen(): void {
     // Set iteration order is insertion order, so the oldest identities are the
     // first ones — exactly the ones worth forgetting.
     while (seen.size > memoryLimit) {
@@ -190,11 +191,18 @@ export function createBlockedBatchAnnouncer(
   return {
     observe(events: readonly TelemetryEvent[]): number {
       const at = now();
-      // Count before remembering: an event is "new" exactly while it is still
-      // uncounted, and the two passes below are the only place that ordering is
-      // known.
-      const fresh = countNewBlockedEvents(events, seen);
-      for (const event of events) remember(event);
+      // Single pass (#774): compute each event identity once, count it while it
+      // is still unseen, then remember it. The previous double pass called
+      // eventKey() (which JSON-serializes the event body) twice per event on
+      // every poll. Batch trimming after the pass preserves insertion order.
+      let fresh = 0;
+      for (const event of events) {
+        const key = eventKey(event);
+        if (seen.has(key)) continue;
+        if (event.decision?.result === "blocked") fresh += 1;
+        seen.add(key);
+      }
+      trimSeen();
 
       if (pending > 0 && at - startedAt >= windowMs) {
         // The window already closed while nothing new arrived — a backgrounded

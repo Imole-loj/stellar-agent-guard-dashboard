@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { copyToClipboard } from "../lib/guard/clipboard.ts";
 import { announce } from "../lib/guard/useAnnounce.ts";
 import { redactDiagnostics } from "../lib/guard/inputSanitizer.ts";
@@ -36,7 +36,10 @@ import { redactDiagnostics } from "../lib/guard/inputSanitizer.ts";
  * never moves focus — after a click the button stays the active element, so a
  * keyboard operator can press Enter again to re-copy without re-tabbing.
  */
-export function CopyButton({
+const COPY_WRAP_CLASS = "copy-wrap";
+const COPY_BUTTON_BASE_CLASS = "secondary copy-btn";
+
+export const CopyButton = memo(function CopyButton({
   value,
   label,
   className,
@@ -61,7 +64,7 @@ export function CopyButton({
     };
   }, []);
 
-  async function handleClick() {
+  const handleClick = useCallback(async () => {
     const sanitized = redactDiagnostics(value);
     const result = await copyToClipboard(sanitized);
     if (revertTimer.current !== null) clearTimeout(revertTimer.current);
@@ -76,14 +79,14 @@ export function CopyButton({
       announce("Copy failed", "assertive");
       revertTimer.current = setTimeout(() => setState("idle"), COPIED_FEEDBACK_MS);
     }
-  }
+  }, [value]);
 
   return (
-    <span className="copy-wrap">
+    <span className={COPY_WRAP_CLASS}>
       <button
         type="button"
-        className={`secondary copy-btn${className ? ` ${className}` : ""}`}
-        onClick={() => void handleClick()}
+        className={`${COPY_BUTTON_BASE_CLASS}${className ? ` ${className}` : ""}`}
+        onClick={handleClick}
         aria-label={`Copy ${label}`}
         title={`Copy ${label}`}
       >
@@ -96,7 +99,7 @@ export function CopyButton({
       )}
     </span>
   );
-}
+});
 
 /** How long the "Copied ✓" swap stays before reverting to "Copy". */
 export const COPIED_FEEDBACK_MS = 2_000;

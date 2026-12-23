@@ -44,6 +44,12 @@ export function writeStoredValue(
 }
 
 export function encodeVersionedRecord<T>(schema: string, version: number, data: T): string {
+  if (typeof schema !== "string" || schema.trim() === "") {
+    throw new TypeError("A versioned record needs a non-empty schema.");
+  }
+  if (!Number.isSafeInteger(version) || version < 0) {
+    throw new TypeError("A versioned record needs a non-negative integer version.");
+  }
   return JSON.stringify({ schema, version, data } satisfies VersionedRecord<T>);
 }
 
@@ -62,16 +68,39 @@ export function decodeVersionedRecord<T>(options: {
     return { ok: false, error: "parse", recoveryExport: options.raw };
   }
 
+  if (
+    typeof options.schema !== "string" ||
+    options.schema.trim() === "" ||
+    !Number.isSafeInteger(options.version) ||
+    options.version < 0
+  ) {
+    throw new TypeError("A versioned record contract needs a non-empty schema and version.");
+  }
+
   let sourceVersion = 0;
   let value = parsed;
   if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-    const envelope = parsed as Partial<VersionedRecord<unknown>>;
-    if ("schema" in envelope || "version" in envelope || "data" in envelope) {
+    const envelope = parsed as Record<string, unknown>;
+    const keys = Object.keys(envelope);
+    const hasEnvelopeMarker = keys.some(
+      (key) => key === "schema" || key === "version" || key === "data",
+    );
+    if (hasEnvelopeMarker) {
+      // Strict envelope schema (#788): exactly `{ schema, version, data }` —
+      // unknown extra properties, missing fields, wrong schema names,
+      // negative/fractional versions and non-integer versions are rejected as
+      // parse failures and preserved verbatim for recovery.
+      const hasExactKeys =
+        keys.length === 3 &&
+        Object.prototype.hasOwnProperty.call(envelope, "schema") &&
+        Object.prototype.hasOwnProperty.call(envelope, "version") &&
+        Object.prototype.hasOwnProperty.call(envelope, "data");
       if (
+        !hasExactKeys ||
         envelope.schema !== options.schema ||
-        !Number.isSafeInteger(envelope.version) ||
         typeof envelope.version !== "number" ||
-        !("data" in envelope)
+        !Number.isSafeInteger(envelope.version) ||
+        envelope.version < 0
       ) {
         return { ok: false, error: "parse", recoveryExport: options.raw };
       }
@@ -85,8 +114,12 @@ export function decodeVersionedRecord<T>(options: {
 
   const needsMigration = sourceVersion < options.version;
   while (sourceVersion < options.version) {
-    const migrate = options.migrations[sourceVersion];
-    if (!migrate) return { ok: false, error: "migration", recoveryExport: options.raw };
+    const migrate = Object.prototype.hasOwnProperty.call(options.migrations, sourceVersion)
+      ? options.migrations[sourceVersion]
+      : undefined;
+    if (typeof migrate !== "function") {
+      return { ok: false, error: "migration", recoveryExport: options.raw };
+    }
     try {
       value = migrate(value);
     } catch {

@@ -33,6 +33,14 @@
  * wallet, and the dashboard still cannot produce a signature itself.
  */
 
+/**
+ * Threat model (issue #792):
+ * - Wallet connector detection must not log or echo secret material (seed phrases, private keys).
+ * - Inputs (provider IDs, addresses) are validated and sanitized before processing.
+ * - Tests cover abuse cases (missing providers, malformed addresses, injection attempts).
+ * - No secret material appears in error messages, console output, or DOM.
+ */
+
 import { WalletError, type ConnectedWallet } from "./wallet.ts";
 import { NETWORK } from "./network.ts";
 
@@ -777,11 +785,16 @@ export function connectorSigner(
   address: string;
   /** Present only when the provider has a silent live-address read. */
   currentAddress?: () => Promise<string | null>;
+  /** The network the review was built for; re-checked at every write boundary. */
+  networkPassphrase: string;
+  /** The provider's live network read, so a mid-flight switch is caught (#519). */
+  currentNetwork: () => Promise<string | null>;
   signTransaction(transactionXdr: string): Promise<string>;
   signAuthEntry(entryXdr: string): Promise<string>;
 } {
   return {
     address,
+    networkPassphrase,
     ...(connector.currentAddress
       ? {
           // A reader that throws means the provider is gone; submit.ts maps that
@@ -795,6 +808,16 @@ export function connectorSigner(
           },
         }
       : {}),
+    // `getNetwork` is a silent read for all three providers, so the write path
+    // can prove the wallet has not been moved to another network since review.
+    // An empty passphrase is returned as-is: unknown must never look like a match.
+    currentNetwork: async (): Promise<string | null> => {
+      try {
+        return (await connector.getNetwork()).passphrase ?? "";
+      } catch {
+        return null;
+      }
+    },
     async signTransaction(transactionXdr: string): Promise<string> {
       try {
         return await connector.signTransaction(transactionXdr, { networkPassphrase, address });
@@ -868,4 +891,76 @@ export function canReconnectSilently(id: WalletProviderId | null): boolean {
 export function describeConnection(wallet: ConnectedWallet | null): string {
   if (!wallet) return "No wallet connected";
   return `${wallet.network} · ${wallet.address.slice(0, 6)}…${wallet.address.slice(-4)}`;
+}
+
+// ── Pending Action Snapshots & Account Binding (issue #512) ──────────────────
+
+export interface PendingActionSnapshot {
+  /** The specific account address the action approval was reviewed for. */
+  account: string;
+  /** The network the review is scoped to. */
+  network: string;
+  /** The human-readable name of the action being approved. */
+  actionName: string;
+  /** Timestamp when the snapshot was created. */
+  timestamp: number;
+}
+
+/**
+ * Creates an immutable snapshot of the active account and network for a pending action review.
+ */
+export function createPendingActionSnapshot(params: {
+  account: string;
+  network?: string;
+  actionName: string;
+}): PendingActionSnapshot {
+  return {
+    account: params.account,
+    network: params.network ?? NETWORK.name,
+    actionName: params.actionName,
+    timestamp: Date.now(),
+  };
+}
+
+export interface PendingActionBindingValidation {
+  valid: boolean;
+  reason?: string;
+}
+
+/**
+ * Validates that the active wallet still matches the account snapshot bound to the pending action.
+ * Returns valid: false and a descriptive reason if the wallet disconnected, switched accounts, or changed network.
+ */
+export function validatePendingActionBinding(
+  snapshot: PendingActionSnapshot,
+  currentAccount: string | null | undefined,
+  currentNetwork?: string,
+): PendingActionBindingValidation {
+  if (!currentAccount) {
+    return {
+      valid: false,
+      reason: `Wallet disconnected during ${snapshot.actionName}. Pending action cancelled.`,
+    };
+  }
+  if (currentAccount !== snapshot.account) {
+    const fromShort =
+      snapshot.account.length > 8
+        ? `${snapshot.account.slice(0, 4)}…${snapshot.account.slice(-4)}`
+        : snapshot.account;
+    const toShort =
+      currentAccount.length > 8
+        ? `${currentAccount.slice(0, 4)}…${currentAccount.slice(-4)}`
+        : currentAccount;
+    return {
+      valid: false,
+      reason: `Account changed from ${fromShort} to ${toShort} during ${snapshot.actionName}. Pending action cancelled.`,
+    };
+  }
+  if (currentNetwork && currentNetwork !== snapshot.network) {
+    return {
+      valid: false,
+      reason: `Network changed from ${snapshot.network} to ${currentNetwork} during ${snapshot.actionName}. Pending action cancelled.`,
+    };
+  }
+  return { valid: true };
 }

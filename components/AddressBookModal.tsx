@@ -22,7 +22,7 @@
  * whoever opened it.
  */
 
-import { useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   applyAddressBookImport,
   deleteContact,
@@ -46,6 +46,45 @@ const ISSUE_LABELS = {
   "alias-conflict": "Alias conflict",
 } as const;
 
+/** One contact row, memoised so editing another field or the draft does not re-render the list. */
+const ContactRow = memo(function ContactRow({
+  contact,
+  onEdit,
+  onRemove,
+}: {
+  contact: Contact;
+  onEdit: (contact: Contact) => void;
+  onRemove: (address: string) => void;
+}) {
+  return (
+    <div className="checkline" style={{ justifyContent: "space-between" }}>
+      <span>
+        <strong style={{ fontSize: 13 }}>{contact.label}</strong>{" "}
+        <span className="mono tiny muted" title={contact.address}>
+          {contact.address.slice(0, 6)}…{contact.address.slice(-4)}
+        </span>
+      </span>
+      <span className="row" style={{ gap: 6 }}>
+        <button className="secondary" onClick={() => onEdit(contact)}>
+          Edit
+        </button>
+        <button className="secondary" onClick={() => onRemove(contact.address)}>
+          Delete
+        </button>
+      </span>
+    </div>
+  );
+});
+
+/**
+ * The operator address book modal (issues #100, #376, #377, #758).
+ *
+ * Performance: the contact list is a memoised row list; edit/remove handlers
+ * are stable `useCallback`s; the derived `addressInBook`, label validation,
+ * preview issue flag and error message are `useMemo`s, so typing a nickname or
+ * toggling an import confirmation does not re-run storage-independent checks
+ * or re-render every unchanged row.
+ */
 export function AddressBookModal({ onClose }: { onClose: () => void }) {
   const [contacts, setContacts] = useState<Contact[]>(() => loadAddressBook());
   const [editingAddress, setEditingAddress] = useState("");
@@ -75,12 +114,12 @@ export function AddressBookModal({ onClose }: { onClose: () => void }) {
     return () => document.removeEventListener("keydown", onKeyDown, true);
   }, [onClose]);
 
-  function clearEditor() {
+  const clearEditor = useCallback(() => {
     setEditingAddress("");
     setEditingLabel("");
     setConflict(null);
     setPendingSave(null);
-  }
+  }, []);
 
   function save() {
     setError(null);
@@ -134,20 +173,23 @@ export function AddressBookModal({ onClose }: { onClose: () => void }) {
     setNotice("No changes were made; the existing entry is untouched.");
   }
 
-  function edit(contact: Contact) {
+  const edit = useCallback((contact: Contact) => {
     setEditingAddress(contact.address);
     setEditingLabel(contact.label);
     setError(null);
     setConflict(null);
     setPendingSave(null);
-  }
+  }, []);
 
-  function remove(address: string) {
-    deleteContact(address);
-    if (editingAddress === address) {
-      clearEditor();
-    }
-  }
+  const remove = useCallback(
+    (address: string) => {
+      deleteContact(address);
+      if (editingAddress === address) {
+        clearEditor();
+      }
+    },
+    [editingAddress, clearEditor],
+  );
 
   function doExport() {
     const blob = new Blob([exportAddressBook(contacts)], { type: "application/json" });
@@ -191,15 +233,24 @@ export function AddressBookModal({ onClose }: { onClose: () => void }) {
     clearEditor();
   }
 
-  const addressInBook = contacts.some((contact) => contact.address === editingAddress.trim());
+  const addressInBook = useMemo(
+    () => contacts.some((contact) => contact.address === editingAddress.trim()),
+    [contacts, editingAddress],
+  );
   // The label policy (issue #384) is also enforced here as a field-level error,
   // live as the operator types: invisible and control characters are named at
   // the field instead of only after the save is refused.
-  const labelCheck = validateLabel(editingLabel);
-  const labelError = labelCheck.ok ? null : labelCheck.error;
-  const previewHasIssues =
-    preview !== null &&
-    preview.invalid.length + preview.duplicates.length + preview.aliasConflicts.length > 0;
+  const labelError = useMemo(() => {
+    const labelCheck = validateLabel(editingLabel);
+    return labelCheck.ok ? null : labelCheck.error;
+  }, [editingLabel]);
+  const previewHasIssues = useMemo(
+    () =>
+      preview !== null &&
+      preview.invalid.length + preview.duplicates.length + preview.aliasConflicts.length > 0,
+    [preview],
+  );
+  const visibleIssues = useMemo(() => preview?.issues.slice(0, 20) ?? [], [preview]);
 
   return (
     <div className="modal-backdrop">
@@ -340,7 +391,7 @@ export function AddressBookModal({ onClose }: { onClose: () => void }) {
 
             {previewHasIssues && (
               <ul className="tiny" style={{ margin: "6px 0 0", paddingLeft: 18 }}>
-                {preview.issues.slice(0, 20).map((issue) => (
+                {visibleIssues.map((issue) => (
                   <li key={`${issue.kind}-${issue.index}`}>
                     <strong>{ISSUE_LABELS[issue.kind]}:</strong> {issue.reason}
                   </li>
@@ -398,26 +449,7 @@ export function AddressBookModal({ onClose }: { onClose: () => void }) {
             <p className="tiny muted">No contacts yet. Add one above.</p>
           ) : (
             contacts.map((contact) => (
-              <div
-                key={contact.address}
-                className="checkline"
-                style={{ justifyContent: "space-between" }}
-              >
-                <span>
-                  <strong style={{ fontSize: 13 }}>{contact.label}</strong>{" "}
-                  <span className="mono tiny muted" title={contact.address}>
-                    {contact.address.slice(0, 6)}…{contact.address.slice(-4)}
-                  </span>
-                </span>
-                <span className="row" style={{ gap: 6 }}>
-                  <button className="secondary" onClick={() => edit(contact)}>
-                    Edit
-                  </button>
-                  <button className="secondary" onClick={() => remove(contact.address)}>
-                    Delete
-                  </button>
-                </span>
-              </div>
+              <ContactRow key={contact.address} contact={contact} onEdit={edit} onRemove={remove} />
             ))
           )}
         </div>

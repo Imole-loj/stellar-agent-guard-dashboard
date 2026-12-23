@@ -31,12 +31,14 @@ import {
 import { validateAssetCapOverrides, type AssetCapOverride } from "./assetCapsCsv.ts";
 import { NETWORK } from "./network.ts";
 
+/** The only on-disk schema version this build reads and writes. */
 export const POLICY_SCHEMA_VERSION = 2 as const;
 
 // ---------------------------------------------------------------------------
 // On-disk shape (version 2)
 // ---------------------------------------------------------------------------
 
+/** The portable, operator-editable representation of a complete guard policy. */
 export interface PolicyExportV2 {
   version: 2;
   /** Public network name; prevents applying a portable file to the wrong network. */
@@ -89,11 +91,14 @@ function accountAddressField(label: string) {
   });
 }
 
-/** A cap/duration field: digits only, blank means "off" (0). Rejects negative values by construction. */
-function nonNegativeAmountField(label: string) {
-  return z.string().refine((value) => /^\d*$/.test(value), {
-    message: `${label} must be a non-negative whole number of units (digits only), blank to disable; maximum i128 value`,
-  });
+function isNonNegativeIntegerString(value: string): boolean {
+  return /^\d*$/.test(value);
+}
+
+function isPositiveAssetCapStroops(value: string): boolean {
+  return (
+    /^\d+$/.test(value) && BigInt(value) > 0n && BigInt(value) <= BigInt(Number.MAX_SAFE_INTEGER)
+  );
 }
 
 const protocolRuleSchema = z.object({
@@ -105,26 +110,19 @@ const protocolRuleSchema = z.object({
 
 const assetCapEntrySchema = z.object({
   asset_contract_address: contractAddressField("per_asset_caps asset_contract_address"),
-  max_cap_stroops: z
-    .string()
-    .refine(
-      (value) =>
-        /^\d+$/.test(value) &&
-        BigInt(value) > 0n &&
-        BigInt(value) <= BigInt(Number.MAX_SAFE_INTEGER),
-      {
-        message:
-          "per_asset_caps max_cap_stroops must be a positive whole number not exceeding i128 max",
-      },
-    ),
+  max_cap_stroops: z.string().refine(isPositiveAssetCapStroops, {
+    message:
+      "per_asset_caps max_cap_stroops must be a positive whole number not exceeding i128 max",
+  }),
   symbol: z.string().min(1, "per_asset_caps symbol is required"),
 });
 
-const amountFieldSchema = z.string().refine((value) => /^\d*$/.test(value), {
+const amountFieldSchema = z.string().refine(isNonNegativeIntegerString, {
   message:
     "amount must be a non-negative whole number of units (digits only), blank to disable; maximum i128 value",
 });
 
+/** Zod validator for the complete version 2 on-disk export shape. */
 export const policyExportSchemaV2 = z.object({
   version: z.number().refine((value) => value === POLICY_SCHEMA_VERSION, {
     message: `Unknown schema version; this build only supports version ${POLICY_SCHEMA_VERSION}`,
@@ -144,24 +142,54 @@ export const policyExportSchemaV2 = z.object({
   paused: z.boolean(),
 });
 
+type ValidatedPolicyExport = z.infer<typeof policyExportSchemaV2>;
+
 // ---------------------------------------------------------------------------
 // Path formatting -- turns zod's issue.path into "per_asset_caps[0].symbol"
 // rather than a bare array, so an operator can find the exact broken field.
 // ---------------------------------------------------------------------------
 
+/** One validation error located by its dotted/indexed path in the exported JSON. */
 export interface PolicyImportIssue {
   path: string;
   message: string;
 }
 
+function renderPathSegment(segment: PropertyKey): string {
+  // JSON has no symbol keys, so this branch is unreachable in practice;
+  // handled defensively since zod's issue.path type is PropertyKey[].
+  return typeof segment === "symbol" ? segment.toString() : String(segment);
+}
+
 function formatPath(path: ReadonlyArray<PropertyKey>): string {
   return path.reduce<string>((acc, segment) => {
     if (typeof segment === "number") return `${acc}[${segment}]`;
-    // JSON has no symbol keys, so this branch is unreachable in practice;
-    // handled defensively since zod's issue.path type is PropertyKey[].
-    const rendered = typeof segment === "symbol" ? segment.toString() : segment;
-    return acc === "" ? String(rendered) : `${acc}.${rendered}`;
+    const rendered = renderPathSegment(segment);
+    return acc === "" ? rendered : `${acc}.${rendered}`;
   }, "");
+}
+
+/** Maps a draft validation field name to its on-disk JSON field name. */
+const IMPORT_PATHS: Readonly<Record<keyof PolicyDraft, string>> = {
+  perTxCap: "max_amount_per_tx",
+  windowCap: "window_cap",
+  windowSecs: "window_seconds",
+  assets: "assets",
+  assetCaps: "per_asset_caps",
+  recipients: "denied_recipients",
+  allowAnyRecipient: "allow_any_recipient",
+  protocols: "allowed_protocols",
+  activeFrom: "active_from",
+  activeUntil: "active_until",
+  paused: "paused",
+  dmsGraceSecs: "dead_man_switch_seconds",
+};
+
+function formatDraftIssues(issues: readonly FieldIssue[]): PolicyImportIssue[] {
+  return issues.map((issue) => ({
+    path: IMPORT_PATHS[issue.field],
+    message: issue.message,
+  }));
 }
 
 // ---------------------------------------------------------------------------
@@ -172,6 +200,17 @@ function renderAmount(value: bigint): string {
   return value === 0n ? "" : value.toString();
 }
 
+/**
+ * Build the version 2 on-disk policy object from a contract-ready config.
+ *
+ * Zero `bigint` caps become blank strings, matching the draft convention where
+ * blank means "disabled" rather than an explicit zero.
+ *
+ * @param config - Validated policy configuration to serialize.
+ * @param assetCaps - Client-side per-asset cap overrides to include in the file.
+ * @param network - Public network name recorded in the file (defaults to the active network).
+ * @returns The plain, JSON-serializable version 2 policy object.
+ */
 export function policyToExport(
   config: PolicyConfig,
   assetCaps: AssetCapOverride[],
@@ -202,7 +241,15 @@ export function policyToExport(
   };
 }
 
-/** Serialized file text, matching the trailing-newline convention used by exportAssetCapsJson. */
+/**
+ * Serialize a policy configuration as pretty-printed JSON with a trailing newline,
+ * matching the convention used by `exportAssetCapsJson`.
+ *
+ * @param config - Validated policy configuration to serialize.
+ * @param assetCaps - Client-side per-asset cap overrides to include in the file.
+ * @param network - Public network name recorded in the file (defaults to the active network).
+ * @returns The complete export file text.
+ */
 export function exportPolicyToJson(
   config: PolicyConfig,
   assetCaps: AssetCapOverride[],
@@ -210,24 +257,25 @@ export function exportPolicyToJson(
 ): string {
   return `${JSON.stringify(policyToExport(config, assetCaps, network), null, 2)}\n`;
 }
-/** `YYYY-MM-DDTHH-mm-ss-sssZ.guard-policy.json`, filesystem-safe on every OS. */
+
+/**
+ * Build a filesystem-safe timestamped filename for a policy export.
+ *
+ * @param now - Timestamp to render (defaults to the current time).
+ * @returns A name of the form `YYYY-MM-DDTHH-mm-ss-sssZ.guard-policy.json`.
+ */
 export function policyExportFilename(now: Date = new Date()): string {
   const stamp = now.toISOString().replace(/[:.]/g, "-");
   return `${stamp}.guard-policy.json`;
 }
 
+/** Either the export file text plus filename, or the field-level reasons it was refused. */
 export type PolicyExportOutcome =
   { ok: true; json: string; filename: string } | { ok: false; issues: FieldIssue[] };
 
-/**
- * The single call the UI needs: validates the draft (including asset-cap
- * overrides, which `buildPolicyConfig` does not check on its own) and, if
- * valid, produces the file text and a timestamped filename.
- */
-export function exportPolicyDraft(
+function validateDraftForExport(
   draft: PolicyDraft,
-  network: string = NETWORK.name,
-): PolicyExportOutcome {
+): { ok: true; config: PolicyConfig } | { ok: false; issues: FieldIssue[] } {
   const assetCapIssues: FieldIssue[] = validateAssetCapOverrides(draft.assetCaps).map(
     (message) => ({
       field: "assetCaps",
@@ -235,15 +283,35 @@ export function exportPolicyDraft(
     }),
   );
   const built = buildPolicyConfig(draft);
-
   if (!built.ok || assetCapIssues.length > 0) {
     const baseIssues = built.ok ? [] : built.issues;
     return { ok: false, issues: [...baseIssues, ...assetCapIssues] };
   }
+  return { ok: true, config: built.config };
+}
+
+/**
+ * Validate an operator's draft and, if valid, produce the export file text and
+ * filename in one call. Asset-cap overrides are checked here in addition to
+ * `buildPolicyConfig`, which does not validate them on its own.
+ *
+ * @param draft - The form draft to validate and export.
+ * @param network - Public network name recorded in the file (defaults to the active network).
+ * @returns The serialized export and filename, or every field-level validation issue.
+ * @example
+ * const outcome = exportPolicyDraft(draft);
+ * if (outcome.ok) download(outcome.json, outcome.filename);
+ */
+export function exportPolicyDraft(
+  draft: PolicyDraft,
+  network: string = NETWORK.name,
+): PolicyExportOutcome {
+  const validated = validateDraftForExport(draft);
+  if (!validated.ok) return validated;
 
   return {
     ok: true,
-    json: exportPolicyToJson(built.config, draft.assetCaps, network),
+    json: exportPolicyToJson(validated.config, draft.assetCaps, network),
     filename: policyExportFilename(),
   };
 }
@@ -256,13 +324,13 @@ function parseAmount(value: string): bigint {
   return value === "" ? 0n : BigInt(value);
 }
 
+/** Either a validated editor draft or the JSON-path-level reasons the file was refused. */
 export type PolicyImportResult =
   { ok: true; draft: PolicyDraft } | { ok: false; issues: PolicyImportIssue[] };
 
-export function importPolicyFromJson(
+function parsePolicyJson(
   source: string,
-  expectedNetwork: string = NETWORK.name,
-): PolicyImportResult {
+): { ok: true; data: ValidatedPolicyExport } | { ok: false; issues: PolicyImportIssue[] } {
   let parsed: unknown;
   try {
     parsed = JSON.parse(source);
@@ -281,22 +349,24 @@ export function importPolicyFromJson(
     };
   }
 
-  const data = result.data;
-  if (data.network !== expectedNetwork) {
-    return {
-      ok: false,
-      issues: [
-        {
-          path: "network",
-          message:
-            `This file targets "${data.network}", but the dashboard is configured for "${expectedNetwork}". ` +
-            "Switch networks or import a matching export.",
-        },
-      ],
-    };
-  }
+  return { ok: true, data: result.data };
+}
 
-  const config: PolicyConfig = {
+function networkMismatchIssue(
+  fileNetwork: string,
+  expectedNetwork: string,
+): PolicyImportIssue | null {
+  if (fileNetwork === expectedNetwork) return null;
+  return {
+    path: "network",
+    message:
+      `This file targets "${fileNetwork}", but the dashboard is configured for "${expectedNetwork}". ` +
+      "Switch networks or import a matching export.",
+  };
+}
+
+function configFromExport(data: ValidatedPolicyExport): PolicyConfig {
+  return {
     per_tx_cap: parseAmount(data.max_amount_per_tx),
     window_cap: parseAmount(data.window_cap),
     window_secs: parseAmount(data.window_seconds),
@@ -312,13 +382,43 @@ export function importPolicyFromJson(
     active_until: parseAmount(data.active_until),
     paused: data.paused,
   };
+}
 
+function draftFromExport(config: PolicyConfig, data: ValidatedPolicyExport): PolicyDraft {
   const draft = draftFromConfig(config);
   draft.assetCaps = data.per_asset_caps.map((row) => ({
     assetContractAddress: row.asset_contract_address,
     maxCapStroops: row.max_cap_stroops,
     symbol: row.symbol,
   }));
+  return draft;
+}
+
+/**
+ * Parse a policy export file back into an editor draft, checking the schema
+ * version, field shapes, active network, and cross-field policy rules before
+ * returning anything the UI could stage.
+ *
+ * @param source - Raw text of the `.guard-policy.json` file.
+ * @param expectedNetwork - Active public network the file must target (defaults to `NETWORK.name`).
+ * @returns The validated draft, or every validation issue with its JSON path.
+ * @example
+ * const result = importPolicyFromJson(fileText);
+ * if (result.ok) setDraft(result.draft);
+ */
+export function importPolicyFromJson(
+  source: string,
+  expectedNetwork: string = NETWORK.name,
+): PolicyImportResult {
+  const parsed = parsePolicyJson(source);
+  if (!parsed.ok) return parsed;
+
+  const mismatch = networkMismatchIssue(parsed.data.network, expectedNetwork);
+  if (mismatch) return { ok: false, issues: [mismatch] };
+
+  const draft = draftFromExport(configFromExport(parsed.data), parsed.data);
+  const built = buildPolicyConfig(draft);
+  if (!built.ok) return { ok: false, issues: formatDraftIssues(built.issues) };
 
   return { ok: true, draft };
 }

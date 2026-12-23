@@ -532,6 +532,7 @@ label.field .hint {
   border-radius: 0 7px 7px 0;
   margin: 10px 0;
   font-size: 13px;
+  overflow-wrap: anywhere;
 }
 
 .error .t {
@@ -612,17 +613,31 @@ label.field .hint {
 }
 
 /* Empty-state primitive, shared by every data surface (fleet table, telemetry
- * feed, tx history): a centered title + recovery hint, with the surface adding
- * its own recovery control below. Append here; do not fork per-component. */
-.fleet-empty strong,
-.empty-state strong {
+ * feed, tx history, chart): a centered title + recovery hint, with the surface
+ * adding its own recovery control below. Append here; do not fork per-component. */
+.empty-state {
+  margin: 14px 0;
+  padding: 28px 20px;
+  text-align: center;
+}
+
+.empty-state strong,
+.fleet-empty strong {
   display: block;
   margin-bottom: 3px;
 }
 
-.fleet-empty span,
-.empty-state span {
+.empty-state span,
+.fleet-empty span {
   display: block;
+}
+
+.empty-state-action {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 12px;
+  margin-top: 12px;
 }
 
 .demo-badge {
@@ -1073,6 +1088,72 @@ code {
   }
 
   /*
+   * 200% browser zoom (#530).
+   *
+   * Zoom shrinks the layout viewport without changing the device, so a 1280px
+   * monitor at 200% lands at 640 CSS px — inside this breakpoint. The controls
+   * an operator needs under pressure (panic freeze, the network switch, any
+   * submit action) must then stack at full width instead of being squeezed into
+   * a row that clips its last button. Every rule keeps the control visible: no
+   * height caps, no horizontal clipping, and the shared `:focus-visible` outline
+   * is untouched so focus stays visible at this zoom too.
+   */
+  .critical-actions {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .critical-actions > button,
+  .critical-actions .row > button {
+    width: 100%;
+    min-height: 44px;
+  }
+
+  /* Dialogs stay inside the viewport and their actions stay tappable. */
+  .modal-backdrop {
+    padding: 10px;
+  }
+
+  .modal {
+    max-height: calc(100vh - 20px);
+    padding: 14px;
+  }
+
+  .modal .row {
+    flex-wrap: wrap;
+  }
+
+  .modal .row > button {
+    min-height: 44px;
+    flex: 1 1 10rem;
+  }
+
+  /* The confirm/cancel actions need the full width of a phone, not two
+     side-by-side targets that clip their labels. These rules follow the
+     viewport-fit rules above so the column layout and 100% width win. */
+  .modal .row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .modal .row button,
+  .modal button {
+    width: 100%;
+    min-height: 44px;
+  }
+
+  /* The chart and its data table scroll rather than clip at high zoom. */
+  .tchart-frame {
+    overflow-x: auto;
+  }
+
+  .scrolly {
+    overflow-x: auto;
+  }
+
+  /*
    * Stacked data tables (#338).
    *
    * Below the breakpoint a dense table cannot keep the value next to its
@@ -1168,6 +1249,95 @@ code {
   .scrolly.table-stack {
     max-height: none;
     overflow-x: visible;
+  }
+
+  /*
+   * Linear policy comparison (#537).
+   *
+   * Three columns of long addresses and allowlists cannot sit side by side on
+   * a phone. Below the breakpoint every changed field becomes one card read
+   * top to bottom — Field, then Before, then After — with each value prefixed
+   * by its column name from `data-label`, so "before" and "after" are stated in
+   * text rather than implied by position. Cells keep their DOM order (no
+   * `order`, no reversed flex direction), so reading order, screen-reader order
+   * and keyboard order stay identical to the wide layout.
+   */
+  table.diff-linear,
+  table.diff-linear tbody,
+  table.diff-linear tr,
+  table.diff-linear td {
+    display: block;
+    width: 100%;
+  }
+
+  table.diff-linear thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  table.diff-linear tbody tr {
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    margin-bottom: 10px;
+    padding: 8px 12px;
+    background: var(--panel-2);
+  }
+
+  table.diff-linear td {
+    padding: 4px 0;
+    border-bottom: 0;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  table.diff-linear td::before {
+    content: attr(data-label);
+    display: block;
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+  }
+
+  /* The field cell is a row header (`th[scope="row"]`) so the status word
+     rides with the field name; it linearizes exactly like the value cells. */
+  table.diff-linear tbody th {
+    display: block;
+    width: 100%;
+    padding: 4px 0;
+    border-bottom: 0;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  table.diff-linear tbody th::before {
+    content: attr(data-label);
+    display: block;
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+  }
+
+  /* Confirm and Cancel stack full-width in DOM order: Confirm first, as on
+     desktop, with a >=44px touch target. */
+  .policy-diff-actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .policy-diff-actions button {
+    width: 100%;
+    min-height: 44px;
   }
 }
 
@@ -1987,4 +2157,268 @@ code {
 .setup-detail {
   display: block;
   margin-top: 2px;
+}
+
+/* Read-only policy review print view (issue #468) */
+.policy-review-print-modal {
+  max-width: 820px;
+  width: 90vw;
+  max-height: 90vh;
+  overflow-y: auto;
+}
+
+.policy-review-document {
+  background: var(--bg, #fff);
+  color: var(--text, #111);
+  padding: 8px 4px;
+}
+
+.policy-review-header {
+  border-bottom: 2px solid var(--border, #ccc);
+  padding-bottom: 12px;
+  margin-bottom: 16px;
+}
+
+.policy-review-draft-badge {
+  display: inline-block;
+  font-weight: 700;
+  font-size: 0.85rem;
+  letter-spacing: 0.08em;
+  padding: 4px 10px;
+  background: #fff8c5;
+  color: #7a4c00;
+  border: 1px dashed #d4a72c;
+  border-radius: 4px;
+  text-transform: uppercase;
+}
+
+.policy-review-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+  padding: 12px;
+  background: var(--surface-muted, #f6f8fa);
+  border: 1px solid var(--border, #e1e4e8);
+  border-radius: 6px;
+}
+
+.policy-review-meta-grid .meta-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.policy-review-meta-grid .meta-label {
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  color: var(--text-muted, #586069);
+  font-weight: 600;
+}
+
+.policy-review-meta-grid .meta-value {
+  font-size: 0.88rem;
+  font-weight: 600;
+}
+
+.policy-review-section {
+  margin-bottom: 18px;
+}
+
+.policy-review-section .section-title {
+  font-size: 1rem;
+  margin: 0 0 8px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--border, #eaecef);
+}
+
+.policy-summary-box {
+  background: var(--surface-muted, #f6f8fa);
+  padding: 8px 12px;
+  border: 1px solid var(--border, #e1e4e8);
+  border-radius: 4px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.review-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.85rem;
+}
+
+.review-table th,
+.review-table td {
+  padding: 6px 10px;
+  border: 1px solid var(--border, #e1e4e8);
+  text-align: left;
+}
+
+.review-table th {
+  background: var(--surface-muted, #f6f8fa);
+  font-weight: 600;
+}
+
+.review-list {
+  margin: 4px 0;
+  padding-left: 20px;
+}
+
+@media print {
+  body * {
+    visibility: hidden;
+  }
+  .policy-review-print-backdrop,
+  .policy-review-print-backdrop * {
+    visibility: visible;
+  }
+  .policy-review-print-backdrop {
+    position: absolute !important;
+    left: 0 !important;
+    top: 0 !important;
+    width: 100% !important;
+    background: white !important;
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+  .policy-review-print-modal {
+    position: static !important;
+    box-shadow: none !important;
+    border: none !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    overflow: visible !important;
+  }
+  .policy-review-document {
+    padding: 0 !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+  .policy-review-draft-badge {
+    border: 2px solid #000 !important;
+    color: #000 !important;
+    background: transparent !important;
+  }
+}
+
+/* Telemetry row action menu (#533): rendered inline, never a floating popup, so a
+ * scrolling table cannot clip it. Items are full-width buttons for a real target. */
+.row-menu-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 6px;
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--panel-2);
+}
+
+.row-menu-list button {
+  text-align: left;
+  min-height: 32px;
+}
+
+.row-menu-details {
+  margin: 6px 0 0;
+  overflow-wrap: anywhere;
+}
+
+.row-menu-details dd {
+  margin: 0 0 4px;
+}
+
+/* A failed fleet read prints its reason in the cell, wrapped, never clipped. */
+.fleet-read-error {
+  margin-top: 4px;
+  color: var(--danger);
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+/* Skip link (#534): first focusable element on every route, visible on focus. */
+.skip-link {
+  position: absolute;
+  left: 8px;
+  top: -48px;
+  z-index: 100;
+  padding: 8px 12px;
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+}
+
+.skip-link:focus {
+  top: 8px;
+}
+
+/* Dashboard controls stay reachable within narrow panels (#807). */
+.dashboard-grid,
+.dashboard-grid > .panel,
+.dashboard-panel-heading,
+.dashboard-panel-body {
+  min-width: 0;
+  max-width: 100%;
+}
+.dashboard-panel-heading {
+  flex: 1 1 12rem;
+}
+.dashboard-grid > .panel h2 {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.dashboard-panel-controls {
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+.dashboard-panel-body {
+  overflow-wrap: anywhere;
+}
+.dashboard-panel-body pre {
+  max-width: 100%;
+  overflow-x: auto;
+}
+.dashboard-layout-selection {
+  min-width: 0;
+  max-width: 100%;
+}
+.dashboard-layout-select {
+  min-width: 0;
+  width: 180px;
+  max-width: 100%;
+}
+.refresh-placeholder {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+}
+.refresh-placeholder .skeleton {
+  flex: 0 0 auto;
+  margin: 0;
+}
+@media (max-width: 640px) {
+  .dashboard-panel-header {
+    align-items: flex-start;
+  }
+  .dashboard-panel-heading {
+    flex-basis: 100%;
+  }
+  .dashboard-panel-controls {
+    width: 100%;
+  }
+  .dashboard-panel-controls button {
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .dashboard-layout-selection {
+    flex: 1 1 100%;
+  }
+  .dashboard-layout-select {
+    flex: 1 1 0;
+  }
 }

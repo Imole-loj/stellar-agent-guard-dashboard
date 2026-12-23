@@ -41,6 +41,7 @@ import { jsonWithBigints } from "./scval.ts";
 import type { DmsAlert } from "./dmsAlert.ts";
 import { looksLikeContractAddress, defaultGuardLabel } from "./instance.ts";
 import { findSecretKeyInText, findDisallowedLabelChar } from "./inputSanitizer.ts";
+import { DIAGNOSTIC_REDACTED, redactDiagnosticText } from "../rpc/timeouts.ts";
 
 // ── The alert vocabulary ───────────────────────────────────────────────────
 
@@ -181,6 +182,54 @@ function defaultStorage(): StorageLike | null {
  * operator meant. A host that will not parse is likewise refused; it would
  * otherwise resolve to an endpoint nobody chose.
  */
+const SECRET_QUERY_PARAM_RE =
+  /(?:^|[_-])(token|secret|key|apikey|api_key|auth|password|passwd|pwd|sig|signature|bearer|credential|private_key|jwt|session|hmac)(?:$|[_-])/i;
+
+/**
+ * Detect likely secret-bearing query parameters in a webhook URL (#497).
+ *
+ * Returns the deduplicated list of offending parameter names without echoing
+ * their values. Checks both secret-like parameter names (`token`, `secret`,
+ * `api_key`, `auth`, `sig`, etc.) and Stellar secret seed values (`S...`).
+ */
+export function detectWebhookUrlSecretParams(url: string): string[] {
+  const trimmed = url.trim();
+  if (trimmed === "") return [];
+  const offending = new Set<string>();
+  try {
+    const parsed = new URL(trimmed);
+    for (const [name, value] of parsed.searchParams.entries()) {
+      if (SECRET_QUERY_PARAM_RE.test(name) || findSecretKeyInText(value) !== null) {
+        offending.add(name);
+      }
+    }
+  } catch {
+    const qIdx = trimmed.indexOf("?");
+    if (qIdx !== -1) {
+      const queryPart = trimmed.slice(qIdx + 1).split("#")[0] ?? "";
+      for (const pair of queryPart.split("&")) {
+        if (!pair) continue;
+        const eqIdx = pair.indexOf("=");
+        const name = decodeURIComponent(eqIdx === -1 ? pair : pair.slice(0, eqIdx));
+        const value = eqIdx === -1 ? "" : pair.slice(eqIdx + 1);
+        if (SECRET_QUERY_PARAM_RE.test(name) || findSecretKeyInText(value) !== null) {
+          offending.add(name || "query");
+        }
+      }
+    }
+  }
+  return [...offending];
+}
+
+/**
+ * Redact embedded userinfo and query-string parameter values from a webhook URL
+ * for safe diagnostics and logs (#497). Never mutates the operator's input.
+ */
+export function redactWebhookUrl(url: string): string {
+  if (!url || typeof url !== "string") return "";
+  return redactDiagnosticText(url);
+}
+
 export function validateWebhookUrl(url: string): string | null {
   const trimmed = url.trim();
   if (trimmed === "") return "Enter a webhook URL.";
@@ -199,8 +248,28 @@ export function validateWebhookUrl(url: string): string | null {
   if (parsed.username !== "" || parsed.password !== "" || authorityHasCredentials(trimmed)) {
     return "Remove the username, password, or `@` from the host. A webhook URL must not carry credentials.";
   }
-  if (parsed.protocol === "https:") return null;
-  if (parsed.protocol === "http:" && isLoopbackHost(parsed.hostname)) return null;
+  if (parsed.protocol === "https:") {
+    const secretParams = detectWebhookUrlSecretParams(trimmed);
+    if (secretParams.length > 0) {
+      return `Remove secret-bearing query parameter(s) (${secretParams.join(", ")}) from the webhook URL; secrets in query strings must not be stored.`;
+    }
+    // SSRF hardening (#780): refuse hosts that resolve to this machine, a
+    // private network or a cloud metadata endpoint. The dispatcher runs in the
+    // operator's browser, but a stored config can still be pointed at internal
+    // services or 169.254.169.254 and tricked into sending from inside a
+    // network the page could not otherwise reach.
+    if (isBlockedWebhookHost(parsed.hostname)) {
+      return BLOCKED_WEBHOOK_HOST_MESSAGE;
+    }
+    return null;
+  }
+  if (parsed.protocol === "http:" && isLoopbackHost(parsed.hostname)) {
+    const secretParams = detectWebhookUrlSecretParams(trimmed);
+    if (secretParams.length > 0) {
+      return `Remove secret-bearing query parameter(s) (${secretParams.join(", ")}) from the webhook URL; secrets in query strings must not be stored.`;
+    }
+    return null;
+  }
   if (parsed.protocol === "http:") {
     return "Use https:// for a webhook URL. Plain http is only allowed on localhost.";
   }
@@ -214,6 +283,9 @@ function authorityHasCredentials(raw: string): boolean {
   return authority.includes("@");
 }
 
+const BLOCKED_WEBHOOK_HOST_MESSAGE =
+  "Use a public webhook host. Loopback, private-network, link-local and cloud-metadata addresses are not allowed.";
+
 function isLoopbackHost(hostname: string): boolean {
   return (
     hostname === "localhost" ||
@@ -221,6 +293,86 @@ function isLoopbackHost(hostname: string): boolean {
     hostname === "[::1]" ||
     hostname === "::1"
   );
+}
+
+/** Parse a canonical dotted-quad IPv4 hostname, or null when it is not one. */
+function parseIpv4(hostname: string): [number, number, number, number] | null {
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(hostname);
+  if (!match) return null;
+  const octets = match.slice(1).map(Number);
+  if (octets.some((part) => part > 255)) return null;
+  return octets as [number, number, number, number];
+}
+
+function isPrivateIpv4(octets: [number, number, number, number]): boolean {
+  const [a, b] = octets;
+  return (
+    a === 0 || // "this network" / unspecified
+    a === 10 || // private class A
+    a === 127 || // loopback
+    (a === 100 && b >= 64 && b <= 127) || // carrier-grade NAT
+    (a === 169 && b === 254) || // link-local, incl. cloud metadata
+    (a === 172 && b >= 16 && b <= 31) || // private class B
+    (a === 192 && b === 0) || // IETF protocol assignments
+    (a === 192 && b === 168) || // private class C
+    (a === 198 && (b === 18 || b === 19)) || // benchmarking
+    (a === 198 && b === 51) || // documentation range 198.51.100.0/24
+    (a === 203 && b === 0) || // documentation range 203.0.113.0/24
+    a >= 224 // multicast, reserved and broadcast
+  );
+}
+
+/** Decode a trailing IPv4-mapped IPv6 pair (e.g. `::ffff:7f00:1` → 127.0.0.1). */
+function ipv4FromMappedHex(tail: string): [number, number, number, number] | null {
+  if (tail.includes(".")) return parseIpv4(tail);
+  const pair = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
+  if (!pair) return null;
+  const high = parseInt(pair[1]!, 16);
+  const low = parseInt(pair[2]!, 16);
+  return [high >> 8, high & 0xff, low >> 8, low & 0xff];
+}
+
+function isPrivateIpv6(hostname: string): boolean {
+  const bare =
+    hostname.startsWith("[") && hostname.endsWith("]") ? hostname.slice(1, -1) : hostname;
+  const address = bare.toLowerCase();
+  if (address === "::" || address === "::1") return true;
+  // IPv4-mapped / IPv4-compatible forms (::ffff:127.0.0.1, ::ffff:7f00:1, ::127.0.0.1)
+  if (address.startsWith("::ffff:")) {
+    const v4 = ipv4FromMappedHex(address.slice("::ffff:".length));
+    if (v4) return isPrivateIpv4(v4);
+  }
+  if (address.startsWith("::") && !address.startsWith("::ffff:")) {
+    const v4 = ipv4FromMappedHex(address.slice(2));
+    if (v4) return isPrivateIpv4(v4);
+  }
+  if (address.startsWith("fc") || address.startsWith("fd")) return true; // unique local fc00::/7
+  if (/^fe[89ab]/.test(address)) return true; // link-local fe80::/10
+  if (address.startsWith("ff")) return true; // multicast
+  if (address.startsWith("2001:db8:")) return true; // documentation
+  return false;
+}
+
+/** True when a webhook host is loopback, private, link-local, metadata or reserved. */
+export function isBlockedWebhookHost(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase().replace(/\.$/, "");
+  if (host === "") return true;
+  if (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host === "localhost.localdomain" ||
+    host === "ip6-localhost" ||
+    host === "ip6-loopback" ||
+    host === "metadata" ||
+    host === "metadata.google.internal" ||
+    host === "instance-data"
+  ) {
+    return true;
+  }
+  const v4 = parseIpv4(host);
+  if (v4) return isPrivateIpv4(v4);
+  if (host.includes(":")) return isPrivateIpv6(host);
+  return false;
 }
 
 /** Clamp the cooldown into a range that cannot silence alerts forever or busy-loop. */
@@ -373,6 +525,11 @@ export function saveWebhookSettings(
   storage: StorageLike | null = defaultStorage(),
 ): WebhookSettings {
   const normalised = normalizeWebhookSettings(settings);
+  // Prevent secret-bearing query parameters from being persisted (#497) without
+  // silently rewriting the operator's destination URL.
+  if (detectWebhookUrlSecretParams(normalised.url).length > 0) {
+    return normalised;
+  }
   if (storage) {
     try {
       storage.setItem(WEBHOOK_SETTINGS_STORAGE_KEY, JSON.stringify(normalised));
@@ -704,6 +861,33 @@ function browserReportsOffline(): boolean {
  * may still have landed), `cors` (the host is fine but does not allow this page
  * — the endpoint has to change) and `network` (nothing answered at that address).
  */
+let lastDispatchResult: DispatchResult | null = null;
+const dispatchListeners = new Set<() => void>();
+
+/** Latest webhook dispatch outcome observed in this tab (#499). */
+export function getLastWebhookDispatch(): DispatchResult | null {
+  return lastDispatchResult;
+}
+
+/** Subscribe to webhook dispatch outcome updates in this tab (#499). */
+export function subscribeLastWebhookDispatch(listener: () => void): () => void {
+  dispatchListeners.add(listener);
+  return () => {
+    dispatchListeners.delete(listener);
+  };
+}
+
+/** Reset recorded dispatch status (for test isolation). */
+export function clearLastWebhookDispatch(): void {
+  lastDispatchResult = null;
+}
+
+function recordDispatchResult(result: DispatchResult): DispatchResult {
+  lastDispatchResult = result;
+  for (const listener of [...dispatchListeners]) listener();
+  return result;
+}
+
 export async function dispatchWebhook(
   payload: WebhookPayload,
   settings: WebhookSettings,
@@ -713,7 +897,7 @@ export async function dispatchWebhook(
     ok: false,
     outcome,
     status: null,
-    error,
+    error: error === null ? null : redactDiagnosticText(error),
     payload,
   });
 
@@ -738,7 +922,9 @@ export async function dispatchWebhook(
 
   const doFetch = deps.fetch ?? globalThis.fetch;
   if (typeof doFetch !== "function") {
-    return notSent("failed", "This browser has no fetch, so nothing could be sent.");
+    return recordDispatchResult(
+      notSent("failed", "This browser has no fetch, so nothing could be sent."),
+    );
   }
   const timeoutMs = deps.timeoutMs ?? WEBHOOK_TIMEOUT_MS;
   const isOffline = deps.isOffline ?? browserReportsOffline;
@@ -747,7 +933,9 @@ export async function dispatchWebhook(
   try {
     request = await buildWebhookRequest(payload, settings);
   } catch (error) {
-    return notSent("failed", error instanceof Error ? error.message : String(error));
+    return recordDispatchResult(
+      notSent("failed", error instanceof Error ? error.message : String(error)),
+    );
   }
 
   const controller = new AbortController();
@@ -768,32 +956,36 @@ export async function dispatchWebhook(
     ]);
     const status = typeof response.status === "number" ? response.status : null;
     if (status !== null && (status < 200 || status >= 300)) {
-      return {
+      return recordDispatchResult({
         ok: false,
         outcome: "rejected",
         status,
         error: `The webhook endpoint answered ${status}.`,
         payload,
-      };
+      });
     }
-    return { ok: true, outcome: "sent", status, error: null, payload };
+    return recordDispatchResult({ ok: true, outcome: "sent", status, error: null, payload });
   } catch (error) {
     if (error instanceof WebhookTimeoutError || controller.signal.aborted) {
-      return {
+      return recordDispatchResult({
         ok: false,
         outcome: "timeout",
         status: null,
-        error: error instanceof Error ? error.message : String(error),
+        error: redactDiagnosticText(error instanceof Error ? error.message : String(error)),
         payload,
-      };
+      });
     }
-    const message = error instanceof Error ? error.message : String(error);
+    const message = redactDiagnosticText(error instanceof Error ? error.message : String(error));
     if (isOffline()) {
-      return notSent("network", `${message} This browser reports that it is offline.`);
+      return recordDispatchResult(
+        notSent("network", `${message} This browser reports that it is offline.`),
+      );
     }
     // The browser collapsed two very different failures into one `TypeError`, so
     // ask which of them it was instead of guessing from the message text.
-    return notSent((await hostAnswers(request.url, doFetch)) ? "cors" : "network", message);
+    return recordDispatchResult(
+      notSent((await hostAnswers(request.url, doFetch)) ? "cors" : "network", message),
+    );
   } finally {
     clearTimeout(deadline);
   }

@@ -257,3 +257,175 @@ test("simulated alerts escalate warn then danger across the lifecycle", () => {
   assert.match(fired.message, /DMS FIRED/);
   assert.match(fired.message, /simulated/i);
 });
+
+// ── Edge cases and boundaries (issue #707) ─────────────────────────────────
+
+test("simulation constants and labels cover every scenario and phase", () => {
+  assert.equal(SIMULATION_GRACE_SECS, 60);
+  assert.equal(FIRED_SETTLE_SECS, 10);
+  assert.deepEqual(Object.keys(SCENARIO_LABELS).sort(), ["expiring", "tripped"]);
+  assert.deepEqual(Object.keys(PHASE_LABELS).sort(), ["armed", "expired", "fired", "within-grace"]);
+  for (const label of [...Object.values(SCENARIO_LABELS), ...Object.values(PHASE_LABELS)]) {
+    assert.ok(label.trim().length > 0, "no label is blank");
+  }
+});
+
+test("arming keeps the requested scenario and is independent of the start time", () => {
+  const tripped = armScenario("tripped", T0);
+  assert.equal(tripped.scenario, "tripped");
+  assert.equal(tripped.phase, "within-grace");
+  assert.deepEqual(armScenario("expiring", 0), armScenario("expiring", T0));
+});
+
+test("arming matches the first tick of an expiring run", () => {
+  assert.deepEqual(armScenario("expiring", T0), tickScenario("expiring", T0, T0));
+});
+
+test("a tick before the start clamps to zero elapsed instead of adding grace", () => {
+  const early = tickScenario("expiring", T0, T0 - 30_000);
+  assert.equal(early.elapsed, 0);
+  assert.equal(early.remaining, SIMULATION_GRACE_SECS);
+  assert.equal(early.percentElapsed, 0);
+  assert.equal(early.phase, "within-grace");
+
+  const trippedEarly = tickScenario("tripped", T0, T0 - 30_000);
+  assert.equal(trippedEarly.elapsed, 0);
+  assert.equal(trippedEarly.phase, "fired");
+  assert.ok(trippedEarly.remaining === 0, "no negative drift before the run starts");
+});
+
+test("sub-second ticks drain fractional grace without rounding", () => {
+  const halfSecond = tickScenario("expiring", T0, T0 + 500);
+  assert.equal(halfSecond.elapsed, 0.5);
+  assert.equal(halfSecond.remaining, SIMULATION_GRACE_SECS - 0.5);
+  assert.equal(halfSecond.phase, "within-grace");
+
+  const justPastZero = tickScenario("expiring", T0, T0 + SIMULATION_GRACE_SECS * 1000 + 1);
+  assert.equal(justPastZero.phase, "expired");
+  assert.ok(justPastZero.remaining < 0);
+});
+
+test("percentElapsed is clamped to 0–100 at every phase", () => {
+  for (const offsetMs of [-5_000, 0, 30_000, 60_000, 65_000, 70_000, 86_400_000]) {
+    const state = tickScenario("expiring", T0, T0 + offsetMs);
+    assert.ok(state.percentElapsed >= 0 && state.percentElapsed <= 100, `at ${offsetMs}ms`);
+  }
+  assert.equal(tickScenario("expiring", T0, T0 + 30_000).percentElapsed, 50);
+  assert.equal(
+    tickScenario("expiring", T0, T0 + (SIMULATION_GRACE_SECS + 1) * 1000).percentElapsed,
+    100,
+  );
+});
+
+test("the expiring phase sequence is monotonic as the clock moves forward", () => {
+  const order = ["within-grace", "expired", "fired"] as const;
+  let last = 0;
+  for (let ms = 0; ms <= (SIMULATION_GRACE_SECS + FIRED_SETTLE_SECS + 5) * 1000; ms += 250) {
+    const rank = order.indexOf(tickScenario("expiring", T0, T0 + ms).phase as never);
+    assert.ok(rank >= last, `phase never steps back at ${ms}ms`);
+    last = rank;
+  }
+  assert.equal(last, 2, "the run ends fired");
+});
+
+test("tickScenario is deterministic for the same inputs", () => {
+  const a = tickScenario("expiring", T0, T0 + 42_123);
+  const b = tickScenario("expiring", T0, T0 + 42_123);
+  assert.deepEqual(a, b);
+  assert.deepEqual(
+    tickScenario("tripped", T0, T0 + 3_000),
+    tickScenario("tripped", T0, T0 + 3_000),
+  );
+});
+
+test("the tripped scenario keeps counting elapsed while remaining stays settled", () => {
+  const later = tickScenario("tripped", T0, T0 + 600_000);
+  assert.equal(later.elapsed, 600);
+  assert.equal(later.remaining, -FIRED_SETTLE_SECS);
+  assert.equal(later.percentElapsed, 100);
+});
+
+test("the simulated heartbeat equals now when armed and is capped at the grace window", () => {
+  const now = 2_000_000n;
+  assert.equal(simulatedHeartbeat(now, armScenario("expiring", T0)), now);
+  const capped = now - BigInt(SIMULATION_GRACE_SECS);
+  assert.equal(simulatedHeartbeat(now, tickScenario("tripped", T0, T0 + 60_000)), capped);
+  assert.equal(simulatedHeartbeat(now, tickScenario("expiring", T0, T0 + 3_600_000)), capped);
+});
+
+test("the simulated heartbeat rounds fractional silence to whole ledger seconds", () => {
+  const now = 2_000_000n;
+  assert.equal(simulatedHeartbeat(now, tickScenario("expiring", T0, T0 + 400)), now);
+  assert.equal(simulatedHeartbeat(now, tickScenario("expiring", T0, T0 + 600)), now - 1n);
+});
+
+test("the simulated heartbeat clamps a remaining value above the full grace", () => {
+  const now = 2_000_000n;
+  const overfull: SimulationState = {
+    ...armScenario("expiring", T0),
+    remaining: SIMULATION_GRACE_SECS + 30,
+  };
+  assert.equal(simulatedHeartbeat(now, overfull), now, "silence age never goes negative");
+});
+
+test("heartbeat_expired follows the phase: false within grace, true when expired or fired", () => {
+  const within = simulatedStatus(REAL_STATUS, tickScenario("expiring", T0, T0 + 1_000));
+  assert.equal(within.heartbeat_expired, false);
+
+  const expired = tickScenario("expiring", T0, T0 + (SIMULATION_GRACE_SECS + 2) * 1000);
+  assert.equal(expired.phase, "expired");
+  assert.equal(simulatedStatus(REAL_STATUS, expired).heartbeat_expired, true);
+
+  const tripped = simulatedStatus(REAL_STATUS, tickScenario("tripped", T0, T0));
+  assert.equal(tripped.heartbeat_expired, true);
+  assert.equal(tripped.last_heartbeat, REAL_STATUS.now - BigInt(SIMULATION_GRACE_SECS));
+});
+
+test("an already-expired real read is reset to the simulated phase", () => {
+  const realExpired = { ...REAL_STATUS, heartbeat_expired: true };
+  const within = simulatedStatus(realExpired, tickScenario("expiring", T0, T0 + 1_000));
+  assert.equal(within.heartbeat_expired, false, "the rehearsal shows its own phase");
+});
+
+test("simulatedStatus returns a new object", () => {
+  const state = tickScenario("expiring", T0, T0 + 1_000);
+  assert.notEqual(simulatedStatus(REAL_STATUS, state), REAL_STATUS);
+});
+
+test("simulatedPolicy passes a missing policy through as null", () => {
+  assert.equal(simulatedPolicy(null), null);
+});
+
+test("descriptions round the remaining grace up and never show negative seconds", () => {
+  const fractional = tickScenario("expiring", T0, T0 + 10_200); // 49.8s left
+  assert.match(describeSimulation(fractional), /50s left/);
+
+  const negativeWithin: SimulationState = { ...armScenario("expiring", T0), remaining: -3 };
+  assert.match(describeSimulation(negativeWithin), /\b0s left/);
+});
+
+test("the expiring run's fired phase narrates FIRED without the tripped suffix", () => {
+  const fired = tickScenario(
+    "expiring",
+    T0,
+    T0 + (SIMULATION_GRACE_SECS + FIRED_SETTLE_SECS) * 1000,
+  );
+  const text = describeSimulation(fired);
+  assert.match(text, /FIRED/);
+  assert.ok(!text.includes(PHASE_LABELS.fired), "only the tripped scenario appends the label");
+  assert.ok(describeSimulation(tickScenario("tripped", T0, T0)).includes(PHASE_LABELS.fired));
+});
+
+test("simulated alerts are danger once grace is exhausted, in either scenario", () => {
+  const expired = tickScenario("expiring", T0, T0 + (SIMULATION_GRACE_SECS + 1) * 1000);
+  assert.equal(simulatedAlert(expired).severity, "danger");
+  assert.equal(simulatedAlert(tickScenario("tripped", T0, T0)).severity, "danger");
+});
+
+test("the warn alert reports whole seconds of silence and grace", () => {
+  const state = tickScenario("expiring", T0, T0 + 12_600); // 12.6s silent, 47.4s left
+  const alert = simulatedAlert(state);
+  assert.equal(alert.severity, "warn");
+  assert.match(alert.message, /silent 13s/);
+  assert.match(alert.message, /48s of grace left/);
+});

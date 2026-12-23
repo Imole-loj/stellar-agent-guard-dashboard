@@ -37,33 +37,109 @@ export const SECRET_KEY_PATTERN = /^S[A-Z0-9]{55}$/;
 export const SECRET_KEY_WARNING =
   "SECURITY ALERT: You pasted a secret key. This dashboard never requires secret keys. Do not share your private key.";
 
-/** True when the whole value is exactly a Stellar secret seed (whitespace around it ignored). */
+const CONTROL_AND_FORMAT_CHARS_PATTERN = /[\p{Cc}\p{Cf}]/gu;
+const EMBEDDED_SECRET_KEY_PATTERN = /(?:^|[^A-Za-z0-9])(S[A-Z0-9]{55})(?![A-Za-z0-9])/;
+
+const LABEL_CONTROL_CHAR_PATTERN = /\p{Cc}/u;
+const LABEL_ALLOWED_WHITESPACE_PATTERN = /[\t\n\r]/u;
+const LABEL_INVISIBLE_CHAR_PATTERN = /[\p{Cf}\p{Zl}\p{Zp}]/u;
+
+const CODE_POINT_LINE_SEPARATOR = 0x2028;
+const CODE_POINT_PARAGRAPH_SEPARATOR = 0x2029;
+const CODE_POINT_HEX_WIDTH = 4;
+
+const DIAGNOSTIC_REDACTION_RULES: ReadonlyArray<readonly [RegExp, string]> = [
+  // 1. Redact Stellar secret keys (S followed by uppercase alphanumeric characters, standard 56 chars or test sentinels).
+  // Also catch seeds split by invisible format characters, which would otherwise
+  // pass the pattern and leak on copy (#779).
+  [/(^|[^A-Za-z0-9])(S[A-Z0-9\u200B-\u200F\u2060\uFEFF]{50,60})(?![A-Za-z0-9])/g, "$1[REDACTED]"],
+  // 2. Redact credential-like URL userinfo for any URL scheme: scheme://user:pass@host -> scheme://user:[REDACTED]@host
+  [/(\b[a-z][a-z0-9+.-]*:\/\/[^\s/@:]+):[^\s/@]+@/gi, "$1:[REDACTED]@"],
+  // 3. Redact credential-like URL query parameters (expanded to cover OAuth/JWT/signature/session names).
+  [
+    /([?&](?:access_token|refresh_token|id_token|client_secret|secret_key|private_key|token|api_key|apikey|secret|password|passwd|pwd|authorization|auth|bearer|key|signature|sig|credential|session|hmac|jwt)=)[^&\s#]+/gi,
+    "$1[REDACTED]",
+  ],
+  // 4. Redact Bearer/Basic authorization values, including trailing punctuation-safe token characters.
+  [/(Bearer\s+)[A-Za-z0-9_\-\.~+/]+=*/gi, "$1[REDACTED]"],
+  [/(Basic\s+)[A-Za-z0-9+/]+=*/gi, "$1[REDACTED]"],
+  // 5. Redact secret-bearing JSON fields (including snake_case and OAuth names).
+  [
+    /("(?:secretKey|privateKey|secret_key|private_key|password|passwd|secret|token|access_token|refresh_token|apiKey|api_key|client_secret|mnemonic|seedPhrase)"\s*:\s*")[^"]+(")/gi,
+    "$1[REDACTED]$2",
+  ],
+  // 6. Redact common secret-bearing header lines (Authorization: <scheme> <value>).
+  [/((?:^|\n)\s*(?:authorization|x-api-key|x-auth-token)\s*:\s*)[^\r\n]+/gi, "$1[REDACTED]"],
+];
+
+/**
+ * Check whether an entire value (ignoring surrounding whitespace) matches a Stellar secret seed.
+ *
+ * @param value - Candidate input text to test.
+ * @returns `true` when the trimmed string matches `SECRET_KEY_PATTERN`.
+ * @example
+ * isStellarSecretKey("S" + "A".repeat(55)); // true
+ */
 export function isStellarSecretKey(value: string): boolean {
   return SECRET_KEY_PATTERN.test(value.trim());
 }
 
 /**
- * Find a secret-shaped token anywhere in pasted text.
+ * Remove C0/C1 control characters and invisible format characters (bidi
+ * overrides, zero-width joiners, BOM) from a single-line address value (#779).
  *
- * A paste like "key: SA…", a JSON keypair dump or a newline-separated list
- * must be caught as surely as a bare secret, so beyond the exact match this
- * scans for a token standing alone between non-alphanumeric edges. A longer
- * run (57+ characters) or one embedded in other alphanumerics is not a strkey
- * and is deliberately not flagged.
+ * These characters are never part of a Stellar address and can split a secret
+ * seed so a naive pattern misses it or make one address display as another.
+ *
+ * @param value - Raw address input text.
+ * @returns Input string with all `\p{Cc}` and `\p{Cf}` characters stripped.
+ * @example
+ * stripControlCharacters("GABC\u200BDEF"); // "GABCDEF"
+ */
+export function stripControlCharacters(value: string): string {
+  return value.replace(CONTROL_AND_FORMAT_CHARS_PATTERN, "");
+}
+
+/**
+ * Scan arbitrary pasted text for a standalone Stellar secret-seed token.
+ *
+ * Catches bare secrets as well as seeds embedded in labels, JSON, or
+ * multi-line dumps between non-alphanumeric edges; ignores longer (57+ char)
+ * alphanumeric runs.
+ *
+ * @param text - Arbitrary text to scan for a secret seed.
+ * @returns The matched secret seed string, or `null` if none was found.
+ * @example
+ * findSecretKeyInText("key: S" + "A".repeat(55)); // "SAAAA..."
  */
 export function findSecretKeyInText(text: string): string | null {
   if (isStellarSecretKey(text)) return text.trim();
-  const token = /(?:^|[^A-Za-z0-9])(S[A-Z0-9]{55})(?![A-Za-z0-9])/.exec(text);
+  const token = EMBEDDED_SECRET_KEY_PATTERN.exec(text);
   return token?.[1] ?? null;
 }
 
 /**
- * The screening primitive: any value a text field is about to accept goes
- * through here. Clean values pass through untouched; a value that *is* or
- * *contains* a secret seed comes back empty — there is no partial keep.
+ * Screen and normalize a value about to enter a text/address field.
+ *
+ * Screens the raw value first, then strips invisible/control characters and
+ * screens again so seeds split by zero-width joiners or bidi controls cannot
+ * slip through. Any match clears the entire string rather than keeping a
+ * partial value.
+ *
+ * @param value - Candidate field value entered or pasted by the operator.
+ * @returns The cleaned value with control/format characters removed, or `""` if tainted by a secret seed.
+ * @example
+ * sanitizeAddressInput("key: S" + "A".repeat(55)); // ""
  */
 export function sanitizeAddressInput(value: string): string {
-  return findSecretKeyInText(value) === null ? value : "";
+  // Screen the raw value first (so a seed separated by whitespace is still a
+  // tainted value), then normalize invisible/control characters *before* the
+  // second screen, so a seed split by a zero-width joiner or wrapped in bidi
+  // controls cannot slip through. Clean values without such characters are
+  // untouched.
+  if (findSecretKeyInText(value) !== null) return "";
+  const cleaned = stripControlCharacters(value);
+  return findSecretKeyInText(cleaned) === null ? cleaned : "";
 }
 
 const LABEL_CHARACTER_NAMES = new Map<number, string>([
@@ -86,36 +162,70 @@ const LABEL_CHARACTER_NAMES = new Map<number, string>([
   [0xfeff, "BOM"],
 ]);
 
+/** Details describing the first disallowed control or invisible character in a label. */
 export interface DisallowedLabelCharacter {
   index: number;
   code: string;
   name: string;
 }
 
+function formatCodePoint(codePoint: number): string {
+  return `U+${codePoint.toString(16).toUpperCase().padStart(CODE_POINT_HEX_WIDTH, "0")}`;
+}
+
+function resolveDisallowedCharName(codePoint: number, isControl: boolean): string {
+  const known = LABEL_CHARACTER_NAMES.get(codePoint);
+  if (known !== undefined) return known;
+  if (codePoint === CODE_POINT_LINE_SEPARATOR) return "LINE SEPARATOR";
+  if (codePoint === CODE_POINT_PARAGRAPH_SEPARATOR) return "PARAGRAPH SEPARATOR";
+  return isControl ? "CONTROL CHARACTER" : "FORMAT CHARACTER";
+}
+
+function classifyDisallowedLabelChar(
+  character: string,
+  index: number,
+): DisallowedLabelCharacter | null {
+  const isControl =
+    LABEL_CONTROL_CHAR_PATTERN.test(character) && !LABEL_ALLOWED_WHITESPACE_PATTERN.test(character);
+  const isInvisible = LABEL_INVISIBLE_CHAR_PATTERN.test(character);
+  if (!isControl && !isInvisible) return null;
+
+  const codePoint = character.codePointAt(0)!;
+  return {
+    index,
+    code: formatCodePoint(codePoint),
+    name: resolveDisallowedCharName(codePoint, isControl),
+  };
+}
+
+/**
+ * Find the first control or invisible format character prohibited in an operator label.
+ *
+ * Allows tabs, newlines, carriage returns, and international visible text.
+ *
+ * @param value - Label text to inspect.
+ * @returns Metadata for the first disallowed character (with UTF-16 `index`), or `null` if clean.
+ * @example
+ * findDisallowedLabelChar("Vault\u200BPromo"); // { index: 5, code: "U+200B", name: "ZERO WIDTH SPACE" }
+ */
 export function findDisallowedLabelChar(value: string): DisallowedLabelCharacter | null {
   let index = 0;
   for (const character of value) {
-    const codePoint = character.codePointAt(0)!;
-    const isControl = /\p{Cc}/u.test(character) && !/[\t\n\r]/u.test(character);
-    const isInvisible = /[\p{Cf}\p{Zl}\p{Zp}]/u.test(character);
-    if (isControl || isInvisible) {
-      const code = `U+${codePoint.toString(16).toUpperCase().padStart(4, "0")}`;
-      const name =
-        LABEL_CHARACTER_NAMES.get(codePoint) ??
-        (codePoint === 0x2028
-          ? "LINE SEPARATOR"
-          : codePoint === 0x2029
-            ? "PARAGRAPH SEPARATOR"
-            : isControl
-              ? "CONTROL CHARACTER"
-              : "FORMAT CHARACTER");
-      return { index, code, name };
-    }
+    const disallowed = classifyDisallowedLabelChar(character, index);
+    if (disallowed !== null) return disallowed;
     index += character.length;
   }
   return null;
 }
 
+/**
+ * Validate an operator-authored label against the console's visible-text policy.
+ *
+ * @param value - Candidate label text.
+ * @returns `{ ok: true }` when clean, or `{ ok: false, error }` naming the offending character and 1-based position.
+ * @example
+ * validateLabel("Treasury\u200B"); // { ok: false, error: "Label contains ZERO WIDTH SPACE (U+200B) at position 9." }
+ */
 export function validateLabel(value: string): { ok: true } | { ok: false; error: string } {
   const disallowed = findDisallowedLabelChar(value);
   if (!disallowed) return { ok: true };
@@ -126,36 +236,24 @@ export function validateLabel(value: string): { ok: true } | { ok: false; error:
 }
 
 /**
- * Redact secret-like patterns (Stellar secret seeds, URL credentials, auth tokens)
- * from diagnostic text, error messages, and incident summaries before they leave the dashboard.
+ * Redact secret-like patterns (Stellar secret seeds, URL credentials, auth tokens,
+ * JSON secret fields, and auth headers) from diagnostic text before display or export.
  *
- * Keeps public addresses (G..., C...), transaction hashes (64-character hex),
- * and error codes intact.
+ * Keeps public addresses (`G…`, `C…`), 64-character hex transaction hashes, and
+ * error codes intact.
+ *
+ * @param text - Diagnostic text, error message, or summary string.
+ * @returns Sanitized text with secret-like substrings replaced by `[REDACTED]`.
+ * @example
+ * redactDiagnostics("https://user:pass@rpc.example.com?token=abc");
+ * // "https://user:[REDACTED]@rpc.example.com?token=[REDACTED]"
  */
 export function redactDiagnostics(text: string): string {
   if (!text) return text;
   let result = text;
-  // 1. Redact Stellar secret keys (S followed by uppercase alphanumeric characters, standard 56 chars or test sentinels)
-  result = result.replace(/(^|[^A-Za-z0-9])(S[A-Z0-9]{50,60})(?![A-Za-z0-9])/g, "$1[REDACTED]");
-
-  // 2. Redact credential-like URL basic auth credentials: https://user:pass@host -> https://user:[REDACTED]@host
-  result = result.replace(/(https?:\/\/[^\/\s:@]+):[^\/\s:@]+@/g, "$1:[REDACTED]@");
-
-  // 3. Redact credential-like URL query parameters (token, api_key, apikey, secret, password, auth, bearer, key)
-  result = result.replace(
-    /([?&](?:token|api_key|apikey|secret|password|auth|bearer|key)=)[^&\s#]+/gi,
-    "$1[REDACTED]",
-  );
-
-  // 4. Redact Bearer authorization headers/tokens
-  result = result.replace(/(Bearer\s+)[A-Za-z0-9_\-\.]+/gi, "$1[REDACTED]");
-
-  // 5. Redact secret-bearing JSON fields
-  result = result.replace(
-    /("(?:secretKey|privateKey|password|secret|token|apiKey|api_key)"\s*:\s*")[^"]+(")/gi,
-    "$1[REDACTED]$2",
-  );
-
+  for (const [pattern, replacement] of DIAGNOSTIC_REDACTION_RULES) {
+    result = result.replace(pattern, replacement);
+  }
   return result;
 }
 
@@ -163,6 +261,7 @@ export function redactDiagnostics(text: string): string {
 // One current alert, not a queue: repeated blocks accumulate into the attempt
 // count of the alert already on screen rather than stacking dialogs.
 
+/** Active secret-key paste/entry warning surfaced by `<SecretKeyGuard />`. */
 export interface SecretKeyAlert {
   message: string;
   /** How many blocked attempts this alert covers. */
@@ -178,14 +277,26 @@ function emitAlert(): void {
   for (const listener of [...alertListeners]) listener(currentAlert);
 }
 
+/**
+ * Read the current secret-key security alert, if one is active.
+ *
+ * @returns Active `SecretKeyAlert`, or `null` when dismissed.
+ */
 export function getSecretKeyAlert(): SecretKeyAlert | null {
   return currentAlert;
 }
 
 /**
- * Watch the alert. The listener is called once immediately with the current
- * value (so nothing raised before the view mounted is lost) and again on
- * every change. Returns the unsubscribe function.
+ * Watch the secret-key alert store.
+ *
+ * Invokes `listener` immediately with the current alert state so nothing raised
+ * before mount is missed, then again on every subsequent change.
+ *
+ * @param listener - Callback invoked with the active alert or `null`.
+ * @returns Unsubscribe function that removes `listener`.
+ * @example
+ * const stop = subscribeSecretKeyAlerts((alert) => console.log(alert?.attempts ?? 0));
+ * stop();
  */
 export function subscribeSecretKeyAlerts(
   listener: (alert: SecretKeyAlert | null) => void,
@@ -197,7 +308,14 @@ export function subscribeSecretKeyAlerts(
   };
 }
 
-/** Raise (or repeat) the warning. A repeat bumps the attempt count in place. */
+/**
+ * Raise (or repeat) the secret-key security warning.
+ *
+ * Repeated calls while an alert is active increment `attempts` in place while
+ * keeping the original `at` timestamp.
+ *
+ * @param now - Epoch milliseconds for the initial alert timestamp (defaults to `Date.now()`).
+ */
 export function raiseSecretKeyAlert(now: number = Date.now()): void {
   currentAlert =
     currentAlert === null
@@ -206,6 +324,9 @@ export function raiseSecretKeyAlert(now: number = Date.now()): void {
   emitAlert();
 }
 
+/**
+ * Dismiss the active secret-key alert and notify subscribers, if one is present.
+ */
 export function dismissSecretKeyAlert(): void {
   if (currentAlert === null) return;
   currentAlert = null;
@@ -270,6 +391,11 @@ function clearInputValue(element: HTMLInputElement | HTMLTextAreaElement): void 
   element.dispatchEvent(event);
 }
 
+function rejectFieldSecret(element: HTMLInputElement | HTMLTextAreaElement): void {
+  clearInputValue(element);
+  raiseSecretKeyAlert();
+}
+
 function handlePaste(event: Event): void {
   const element = event.target;
   if (!isTextEntryTarget(element)) return;
@@ -279,29 +405,34 @@ function handlePaste(event: Event): void {
   if (pasted === null) return;
   if (findSecretKeyInText(pasted) === null) return;
   event.preventDefault();
-  clearInputValue(element);
-  raiseSecretKeyAlert();
+  rejectFieldSecret(element);
 }
 
 function screenFieldValue(event: Event): void {
   const element = event.target;
   if (!isTextEntryTarget(element)) return;
   if (findSecretKeyInText(element.value) === null) return;
-  clearInputValue(element);
-  raiseSecretKeyAlert();
+  rejectFieldSecret(element);
 }
 
+/** Configuration options for `installSecretKeyGuard`. */
 export interface SecretKeyGuardOptions {
   /** Where the listeners attach; defaults to the current document. */
   target?: Document;
 }
 
 /**
- * Install the document-level paste/change screen.
+ * Install the document-level capture-phase paste, input, and change interceptor.
  *
- * Listeners run in the capture phase so the screen sees every event before any
- * field-level handler can consume it, and they cover every text input on every
- * route — including fields added later. Returns the uninstall function.
+ * Listeners run in capture phase so the screen inspects every event before
+ * field-level handlers can consume it, covering dynamically added text inputs.
+ *
+ * @param options - Optional configuration specifying the target `Document`.
+ * @returns Uninstall callback that detaches all installed listeners.
+ * @example
+ * const uninstall = installSecretKeyGuard();
+ * // later on unmount:
+ * uninstall();
  */
 export function installSecretKeyGuard(options: SecretKeyGuardOptions = {}): () => void {
   const target = options.target ?? (typeof document !== "undefined" ? document : null);

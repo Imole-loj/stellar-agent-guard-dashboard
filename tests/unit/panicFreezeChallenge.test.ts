@@ -533,3 +533,26 @@ test("the challenge flow completes with keyboard interactions only — no pointe
     await rendered.unmount();
   }
 });
+
+test("freeze confirmation explains wallet signing, inclusion and verification with the full guard id", async () => {
+  const { rendered, calls } = await runScenario(FREEZE_CHALLENGE_THRESHOLD_STROOPS - 1n);
+  try {
+    await openDialog(rendered.container);
+    const dialog = rendered.container.querySelector('[role="dialog"]')!;
+    assert.equal(dialog.getAttribute("aria-describedby"), "freeze-confirm-description");
+    const description = dialog.querySelector("#freeze-confirm-description")?.textContent ?? "";
+    assert.ok(description.includes(GUARD), "the operator can inspect the full target guard");
+    assert.match(description, /Signing alone does not freeze/);
+    assert.match(description, /included on chain/);
+    assert.match(description, /re-reads its status/);
+    assert.match(description, /unfreeze\(\)/);
+    assert.doesNotMatch(dialog.textContent ?? "", /stops the agent immediately/);
+    assert.equal(buttonByText(rendered.container, "Sign freeze").disabled, true);
+    await act(async () => buttonByText(rendered.container, "Cancel").click());
+    assert.equal(rendered.container.querySelector('[role="dialog"]'), null);
+    assert.equal(calls.getAccount, 0);
+    assert.equal(calls.sendTransaction, 0);
+  } finally {
+    await rendered.unmount();
+  }
+});

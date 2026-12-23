@@ -79,21 +79,27 @@ export function describeResetPreview(
   current: DashboardLayout,
   target: DashboardLayout,
 ): ResetPreview {
-  const currentIds = current.order.map((placement) => placement.id);
-  const targetIds = target.order.map((placement) => placement.id);
-  const shared = targetIds.filter((id) => currentIds.includes(id));
-  const currentShared = currentIds.filter((id) => targetIds.includes(id));
+  // Set/Map membership avoids the repeated linear scans this preview did on
+  // every render while a reset dialog was open (#767).
+  const currentIdList = current.order.map((placement) => placement.id);
+  const targetIdList = target.order.map((placement) => placement.id);
+  const currentIds = new Set(currentIdList);
+  const targetIds = new Set(targetIdList);
+  const shared = targetIdList.filter((id) => currentIds.has(id));
+  const currentShared = currentIdList.filter((id) => targetIds.has(id));
 
   const moved = shared.filter((id, index) => currentShared[index] !== id);
-  const restored = targetIds.filter((id) => !currentIds.includes(id));
-  const hidden = currentIds.filter((id) => !targetIds.includes(id));
+  const restored = targetIdList.filter((id) => !currentIds.has(id));
+  const hidden = currentIdList.filter((id) => !targetIds.has(id));
 
   const currentCollapsed = new Map(
     current.order.map((placement) => [placement.id, placement.collapsed]),
   );
-  const collapsed = shared.filter(
-    (id) => currentCollapsed.get(id) !== target.order.find((entry) => entry.id === id)?.collapsed,
-  );
+  const targetCollapsed = new Map<PanelId, boolean>();
+  for (const entry of target.order) {
+    if (!targetCollapsed.has(entry.id)) targetCollapsed.set(entry.id, entry.collapsed);
+  }
+  const collapsed = shared.filter((id) => currentCollapsed.get(id) !== targetCollapsed.get(id));
 
   return { moved, restored, hidden, collapsed };
 }
@@ -162,12 +168,22 @@ export function DashboardGrid({ panels }: { panels: GridPanel[] }) {
   };
 
   const byId = useMemo(() => new Map(panels.map((panel) => [panel.id, panel])), [panels]);
-  const availableIds = panels.map((panel) => panel.id);
+  const availableIds = useMemo(() => panels.map((panel) => panel.id), [panels]);
+  // Derived once per layout/panel change instead of on every render (#767).
+  const visiblePlacements = useMemo(
+    () => (layout === null ? [] : layout.order.filter((placement) => byId.has(placement.id))),
+    [layout, byId],
+  );
+  const preview = useMemo(
+    () =>
+      layout === null || resetPreview === null ? null : describeResetPreview(layout, resetPreview),
+    [layout, resetPreview],
+  );
 
   if (layout === null) {
     // First paint: the default order, no interaction, so hydration matches.
     return (
-      <div>
+      <div className="dashboard-grid">
         {panels.map((panel) => (
           <section key={panel.id} className="panel" aria-labelledby={PANEL_TITLE_ID(panel.id)}>
             <h2 style={{ margin: 0 }} id={PANEL_TITLE_ID(panel.id)}>
@@ -181,7 +197,7 @@ export function DashboardGrid({ panels }: { panels: GridPanel[] }) {
   }
 
   const move = (id: PanelId, direction: "up" | "down") => {
-    const visible = layout.order.filter((placement) => byId.has(placement.id));
+    const visible = visiblePlacements;
     const index = visible.findIndex((placement) => placement.id === id);
     const target = direction === "up" ? index - 1 : index + 1;
     if (target < 0 || target >= visible.length) return;
@@ -194,7 +210,7 @@ export function DashboardGrid({ panels }: { panels: GridPanel[] }) {
 
   const dropOn = (targetId: PanelId) => {
     if (dragging === null || dragging === targetId) return;
-    const visible = layout.order.filter((placement) => byId.has(placement.id));
+    const visible = visiblePlacements;
     const toIndex = visible.findIndex((placement) => placement.id === targetId);
     const next = reorderAvailablePanels(layout, dragging, toIndex, availableIds);
     if (next !== layout) {
@@ -285,10 +301,8 @@ export function DashboardGrid({ panels }: { panels: GridPanel[] }) {
     setResetPreview(null);
   };
 
-  const preview = resetPreview === null ? null : describeResetPreview(layout, resetPreview);
-
   return (
-    <div>
+    <div className="dashboard-grid">
       {saveWarning !== null && (
         <div role="alert" className="tiny" data-testid="layout-save-warning">
           {saveWarning}
@@ -297,83 +311,83 @@ export function DashboardGrid({ panels }: { panels: GridPanel[] }) {
           </button>
         </div>
       )}
-      {layout.order
-        .filter((placement) => byId.has(placement.id))
-        .map((placement, index, visible) => {
-          const panel = byId.get(placement.id)!;
-          return (
-            <section
-              key={placement.id}
-              className="panel"
-              aria-labelledby={PANEL_TITLE_ID(placement.id)}
-              onDragOver={(event) => event.preventDefault()}
-              onDrop={() => dropOn(placement.id)}
+      {visiblePlacements.map((placement, index) => {
+        const panel = byId.get(placement.id)!;
+        return (
+          <section
+            key={placement.id}
+            className="panel"
+            aria-labelledby={PANEL_TITLE_ID(placement.id)}
+            onDragOver={(event) => event.preventDefault()}
+            onDrop={() => dropOn(placement.id)}
+          >
+            <div
+              className="row dashboard-panel-header"
+              style={{
+                justifyContent: "space-between",
+                marginBottom: placement.collapsed ? 0 : 8,
+              }}
             >
-              <div
-                className="row"
-                style={{
-                  justifyContent: "space-between",
-                  marginBottom: placement.collapsed ? 0 : 8,
-                }}
-              >
-                <div className="row" style={{ gap: 6 }}>
-                  <button
-                    type="button"
-                    className="secondary"
-                    style={{ cursor: "grab", padding: "4px 8px" }}
-                    draggable
-                    onDragStart={() => setDragging(placement.id)}
-                    onDragEnd={() => setDragging(null)}
-                    aria-label={`Drag handle: ${panel.title}. Position ${index + 1} of ${layout.order.length}`}
-                    aria-grabbed={dragging === placement.id}
-                    title="Drag to reorder"
-                  >
-                    ⠿
-                  </button>
-                  <h2 style={{ margin: 0 }} id={PANEL_TITLE_ID(placement.id)}>
-                    {panel.title}
-                  </h2>
-                </div>
-                <div className="row" style={{ gap: 6 }}>
-                  <button
-                    type="button"
-                    className="secondary"
-                    onClick={() => move(placement.id, "up")}
-                    disabled={index === 0}
-                    aria-label={`Move ${panel.title} earlier`}
-                  >
-                    ↑
-                  </button>
-                  <button
-                    type="button"
-                    className="secondary"
-                    onClick={() => move(placement.id, "down")}
-                    disabled={index === visible.length - 1}
-                    aria-label={`Move ${panel.title} later`}
-                  >
-                    ↓
-                  </button>
-                  <button
-                    type="button"
-                    className="secondary"
-                    onClick={() => {
-                      const collapsed = !placement.collapsed;
-                      persist(setCollapsed(layout, placement.id, collapsed));
-                      announce(`${panel.title} ${collapsed ? "collapsed" : "expanded"}`);
-                    }}
-                    aria-expanded={!placement.collapsed}
-                    aria-controls={`panel-body-${placement.id}`}
-                  >
-                    {placement.collapsed ? "Expand" : "Collapse"}
-                  </button>
-                </div>
+              <div className="row dashboard-panel-heading" style={{ gap: 6 }}>
+                <button
+                  type="button"
+                  className="secondary"
+                  style={{ cursor: "grab", padding: "4px 8px" }}
+                  draggable
+                  onDragStart={() => setDragging(placement.id)}
+                  onDragEnd={() => setDragging(null)}
+                  aria-label={`Drag handle: ${panel.title}. Position ${index + 1} of ${layout.order.length}`}
+                  aria-grabbed={dragging === placement.id}
+                  title="Drag to reorder"
+                >
+                  ⠿
+                </button>
+                <h2 style={{ margin: 0 }} id={PANEL_TITLE_ID(placement.id)}>
+                  {panel.title}
+                </h2>
               </div>
-              {placement.collapsed ? null : (
-                <div id={`panel-body-${placement.id}`}>{panel.content}</div>
-              )}
-            </section>
-          );
-        })}
+              <div className="row dashboard-panel-controls" style={{ gap: 6 }}>
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={() => move(placement.id, "up")}
+                  disabled={index === 0}
+                  aria-label={`Move ${panel.title} earlier`}
+                >
+                  ↑
+                </button>
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={() => move(placement.id, "down")}
+                  disabled={index === visiblePlacements.length - 1}
+                  aria-label={`Move ${panel.title} later`}
+                >
+                  ↓
+                </button>
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={() => {
+                    const collapsed = !placement.collapsed;
+                    persist(setCollapsed(layout, placement.id, collapsed));
+                    announce(`${panel.title} ${collapsed ? "collapsed" : "expanded"}`);
+                  }}
+                  aria-expanded={!placement.collapsed}
+                  aria-controls={`panel-body-${placement.id}`}
+                >
+                  {placement.collapsed ? "Expand" : "Collapse"}
+                </button>
+              </div>
+            </div>
+            {placement.collapsed ? null : (
+              <div className="dashboard-panel-body" id={`panel-body-${placement.id}`}>
+                {panel.content}
+              </div>
+            )}
+          </section>
+        );
+      })}
       <LayoutToolbar
         namedLayouts={namedLayouts}
         activeLayoutName={activeLayoutName}
@@ -419,12 +433,12 @@ function LayoutToolbar({
 
   return (
     <div
-      className="row"
+      className="row dashboard-layout-toolbar"
       style={{ justifyContent: "flex-end", gap: 8, flexWrap: "wrap", marginTop: 16 }}
       data-testid="layout-toolbar"
     >
       {namedLayouts.length > 0 && (
-        <div className="row" style={{ gap: 6, alignItems: "center" }}>
+        <div className="row dashboard-layout-selection" style={{ gap: 6, alignItems: "center" }}>
           <label style={{ fontSize: 12, color: "var(--muted)" }} htmlFor="layout-select">
             Layout:
           </label>
@@ -432,7 +446,8 @@ function LayoutToolbar({
             id="layout-select"
             value={activeLayoutName ?? ""}
             onChange={(event) => onSelectLayout(event.target.value)}
-            style={{ minWidth: 180, padding: "4px 8px" }}
+            className="dashboard-layout-select"
+            style={{ padding: "4px 8px" }}
           >
             <option value="">— Default —</option>
             {namedLayouts.map((namedLayout) => (

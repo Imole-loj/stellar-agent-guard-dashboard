@@ -4,6 +4,7 @@ import { HeaderRefreshStatus } from "../components/HeaderRefreshStatus.tsx";
 import { SecretKeyGuard } from "../components/SecretKeyGuard.tsx";
 import { Tabs } from "../components/bits.tsx";
 import { AriaAnnouncer } from "../components/AriaAnnouncer.tsx";
+import { TxProgressStatus } from "../components/TxProgressStatus.tsx";
 import { PwaRegistrar } from "../components/PwaRegistrar.tsx";
 import { ThemeProvider } from "../components/ThemeProvider.tsx";
 import { ThemeToggle } from "../components/ThemeToggle.tsx";
@@ -11,6 +12,7 @@ import { ToastContainer } from "../components/ToastContainer.tsx";
 import { UnsavedChangesProvider } from "../components/UnsavedChangesProvider.tsx";
 import { PWA_MANIFEST_PATH, PWA_THEME_COLOR } from "../lib/guard/pwa.ts";
 import { NETWORK } from "../lib/guard/network.ts";
+import { helpHref } from "../lib/guard/helpLinks.ts";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -67,9 +69,13 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         <ThemeProvider>
           <PwaRegistrar />
           <AriaAnnouncer />
+          <TxProgressStatus />
           <ToastContainer />
           <SecretKeyGuard />
           <UnsavedChangesProvider>
+            <a className="skip-link" href="#main-content">
+              Skip to main content
+            </a>
             <div className="shell">
               <DemoBadge />
               <header className="top">
@@ -83,6 +89,14 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
                     contracts
                   </a>
                   <a href="https://github.com/aigbagbobila/stellar-agent-guard-sdk">sdk</a>
+                  <a
+                    href={helpHref("keyboard")}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    data-testid="keyboard-help-link"
+                  >
+                    keyboard help
+                  </a>
                 </div>
                 <HeaderRefreshStatus />
               </header>
@@ -93,7 +107,9 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
                 <Tabs />
                 <ThemeToggle />
               </div>
-              {children}
+              <main id="main-content" tabIndex={-1}>
+                {children}
+              </main>
             </div>
           </UnsavedChangesProvider>
         </ThemeProvider>

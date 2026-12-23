@@ -28,16 +28,24 @@ import type {
 
 export type HorizonReadResult<T> = { ok: true; value: T } | { ok: false; error: string };
 
+/**
+ * Construct a Horizon client for reading account signers and thresholds.
+ *
+ * @param horizonUrl - Optional Horizon base URL override (defaults to `defaultHorizonUrl()`).
+ * @returns Configured `Horizon.Server` instance.
+ */
 export function createHorizonServer(horizonUrl?: string): Horizon.Server {
   return new Horizon.Server(horizonUrl ?? defaultHorizonUrl());
 }
 
 /**
- * The Horizon base URL for the dashboard's pinned network.
+ * Return the Horizon base URL for the dashboard's pinned network.
  *
  * The network constant names the passphrase; the Horizon host is derived from
  * the same testnet deployment rather than configurable, so the tracker cannot
  * be pointed at an account from a different network by accident.
+ *
+ * @returns Horizon base URL string.
  */
 export function defaultHorizonUrl(): string {
   // The deployment is pinned to testnet; keep the derivation in one place so a
@@ -58,6 +66,9 @@ interface HorizonSignerRecord {
  * An unrecognised (or absent) type is `unknown`, which the evaluator treats as
  * unattributable — the conservative choice: claiming an exact remaining weight
  * is worse than saying it cannot be known.
+ *
+ * @param type - Raw Horizon signer type string, or `undefined`.
+ * @returns Normalized `SignerKind` value.
  */
 export function signerKind(type: string | undefined): SignerKind {
   switch (type) {
@@ -87,7 +98,12 @@ export interface MultisigAccountSnapshot {
   incompleteReasons: string[];
 }
 
-/** Labels are derived deterministically so tests and UI agree on them. */
+/**
+ * Derive a deterministic display label for a signer by its index.
+ *
+ * @param index - Zero-based signer position in Horizon's response.
+ * @returns Label formatted as `"Signer N"` (1-based).
+ */
 export function defaultSignerLabel(index: number): string {
   return `Signer ${index + 1}`;
 }
@@ -96,11 +112,82 @@ function toHex(bytes: Uint8Array): string {
   return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+function isValidHorizonByte(value: unknown): value is number {
+  return Number.isInteger(value) && (value as number) >= 0 && (value as number) <= 255;
+}
+
+function parseHorizonSigner(
+  value: unknown,
+  index: number,
+  incompleteReasons: string[],
+): MultisigSigner | null {
+  if (typeof value !== "object" || value === null) {
+    incompleteReasons.push(`Horizon returned an invalid signer record at position ${index + 1}.`);
+    return null;
+  }
+  const signer = value as HorizonSignerRecord;
+  if (typeof signer.key !== "string" || !isValidHorizonByte(signer.weight)) {
+    incompleteReasons.push(`Horizon returned incomplete signer data at position ${index + 1}.`);
+    return null;
+  }
+  const kind = signerKind(typeof signer.type === "string" ? signer.type : undefined);
+  if (kind === "ed25519" && signerHint(signer.key) === null) {
+    incompleteReasons.push(
+      `Horizon returned an invalid Ed25519 signer key at position ${index + 1}.`,
+    );
+    return null;
+  }
+  return {
+    key: signer.key,
+    weight: signer.weight,
+    label: defaultSignerLabel(index),
+    kind,
+  };
+}
+
+function parseHorizonSigners(rawSigners: unknown, incompleteReasons: string[]): MultisigSigner[] {
+  if (!Array.isArray(rawSigners)) {
+    incompleteReasons.push("Horizon did not return a complete signer list.");
+    return [];
+  }
+  const signers: MultisigSigner[] = [];
+  rawSigners.forEach((value, index) => {
+    const parsed = parseHorizonSigner(value, index, incompleteReasons);
+    if (parsed !== null) signers.push(parsed);
+  });
+  return signers;
+}
+
+function parseHorizonThresholds(
+  rawThresholds: unknown,
+  incompleteReasons: string[],
+): MultisigThresholds | null {
+  const candidate = rawThresholds as Partial<MultisigThresholds> | undefined;
+  const values = candidate
+    ? [candidate.low_threshold, candidate.med_threshold, candidate.high_threshold]
+    : [];
+  const valid = values.length === 3 && values.every(isValidHorizonByte);
+  if (!valid) {
+    incompleteReasons.push("Horizon did not return all valid account thresholds.");
+    return null;
+  }
+  return {
+    low_threshold: candidate!.low_threshold as number,
+    med_threshold: candidate!.med_threshold as number,
+    high_threshold: candidate!.high_threshold as number,
+  };
+}
+
 /**
  * Read the guarded account's signers and thresholds from Horizon.
  *
  * Signers carrying weight 0 are kept (a disabled signer is real account state
  * worth showing) and order follows Horizon's response, master key first.
+ *
+ * @param server - Horizon client used to query the account record.
+ * @param accountId - Stellar `G…` public key of the account to inspect.
+ * @param now - Optional clock function used to stamp `observedAt`.
+ * @returns `HorizonReadResult` wrapping the `MultisigAccountSnapshot` or an error string.
  */
 export async function readAccountSigners(
   server: Horizon.Server,
@@ -110,63 +197,8 @@ export async function readAccountSigners(
   try {
     const record = (await server.accounts().accountId(accountId).call()) as HorizonAccountRecord;
     const incompleteReasons: string[] = [];
-    const signers: MultisigSigner[] = [];
-    if (!Array.isArray(record.signers)) {
-      incompleteReasons.push("Horizon did not return a complete signer list.");
-    } else {
-      record.signers.forEach((value, index) => {
-        if (typeof value !== "object" || value === null) {
-          incompleteReasons.push(
-            `Horizon returned an invalid signer record at position ${index + 1}.`,
-          );
-          return;
-        }
-        const signer = value as HorizonSignerRecord;
-        if (
-          typeof signer.key !== "string" ||
-          !Number.isInteger(signer.weight) ||
-          (signer.weight as number) < 0 ||
-          (signer.weight as number) > 255
-        ) {
-          incompleteReasons.push(
-            `Horizon returned incomplete signer data at position ${index + 1}.`,
-          );
-          return;
-        }
-        const kind = signerKind(typeof signer.type === "string" ? signer.type : undefined);
-        if (kind === "ed25519" && signerHint(signer.key) === null) {
-          incompleteReasons.push(
-            `Horizon returned an invalid Ed25519 signer key at position ${index + 1}.`,
-          );
-          return;
-        }
-        signers.push({
-          key: signer.key,
-          weight: signer.weight as number,
-          label: defaultSignerLabel(index),
-          kind,
-        });
-      });
-    }
-
-    const rawThresholds = record.thresholds as Partial<MultisigThresholds> | undefined;
-    const thresholdValues = rawThresholds
-      ? [rawThresholds.low_threshold, rawThresholds.med_threshold, rawThresholds.high_threshold]
-      : [];
-    const thresholds =
-      thresholdValues.length === 3 &&
-      thresholdValues.every(
-        (value) => Number.isInteger(value) && (value as number) >= 0 && (value as number) <= 255,
-      )
-        ? {
-            low_threshold: rawThresholds!.low_threshold as number,
-            med_threshold: rawThresholds!.med_threshold as number,
-            high_threshold: rawThresholds!.high_threshold as number,
-          }
-        : null;
-    if (thresholds === null) {
-      incompleteReasons.push("Horizon did not return all valid account thresholds.");
-    }
+    const signers = parseHorizonSigners(record.signers, incompleteReasons);
+    const thresholds = parseHorizonThresholds(record.thresholds, incompleteReasons);
 
     return {
       ok: true,
@@ -190,6 +222,10 @@ export async function readAccountSigners(
  * signature to an account signer but not enough to reconstruct the `G…` key;
  * the returned records therefore carry `hint:<hex>` identities and the caller
  * matches them against `signerHint()` for each account signer.
+ *
+ * @param envelopeXdr - Base64-encoded transaction envelope XDR.
+ * @param passphrase - Network passphrase used to decode the envelope (defaults to `NETWORK.passphrase`).
+ * @returns `HorizonReadResult` containing the decoded `hint:<hex>` signature entries or an error message.
  */
 export function readEnvelopeSignatures(
   envelopeXdr: string,
@@ -212,7 +248,12 @@ export function readEnvelopeSignatures(
   }
 }
 
-/** The 4-byte signature hint of an account signer, for envelope matching. */
+/**
+ * Compute the 4-byte signature hint of an Ed25519 account signer for envelope matching.
+ *
+ * @param signerKey - Stellar signer key string.
+ * @returns Lowercase 8-character hex hint, or `null` if `signerKey` is not a valid Ed25519 `G…` key.
+ */
 export function signerHint(signerKey: string): string | null {
   try {
     return toHex(StrKey.decodeEd25519PublicKey(signerKey).slice(-4));
@@ -230,6 +271,10 @@ export function signerHint(signerKey: string): string | null {
  * to more than one signer the match is reported as ambiguous rather than
  * arbitrarily picking the first: the caller must downgrade the remaining-weight
  * answer to "unknown" instead of attributing weight to the wrong key.
+ *
+ * @param signatures - Envelope signature records (typically `hint:<hex>`).
+ * @param signers - Account signers read from Horizon.
+ * @returns Matched signatures and any colliding `hint:<hex>` strings.
  */
 export function matchEnvelopeSignatures(
   signatures: readonly EnvelopeSignature[],
@@ -256,12 +301,16 @@ export function matchEnvelopeSignatures(
 }
 
 /**
- * Signatures on the envelope that no current account signer claims.
+ * Return envelope signatures that no current account signer claims.
  *
  * Horizon hints can collide (4 bytes of a 32-byte key) across enormous signer
  * sets, so a match here is the tracker's reading of the facts rather than a
  * cryptographic identification — the network itself does the exact check at
  * submission, and this list only informs the display.
+ *
+ * @param signatures - Envelope signature entries (typically `hint:<hex>`).
+ * @param signers - Current account signers read from Horizon.
+ * @returns List of unmatched `hint:<hex>` signer identifiers.
  */
 export function unmatchedSignatures(
   signatures: readonly EnvelopeSignature[],

@@ -168,6 +168,32 @@ export function suggestedAlias(base: string, contacts: readonly Contact[]): stri
 
 const listeners = new Set<() => void>();
 
+/**
+ * Lookup cache (#768). `lookupLabel` is called while rendering every address
+ * in the console, and previously re-read and re-parsed the whole book from
+ * storage on each call. The cache is keyed by the storage object and
+ * validated against the raw stored string, so any add, edit, delete, import or
+ * direct storage write is seen on the next lookup without an explicit bust.
+ */
+interface LookupCacheEntry {
+  raw: string | null;
+  labels: Map<string, string>;
+}
+
+let lookupCache = new WeakMap<StorageLike, LookupCacheEntry>();
+let lookupStats = { hits: 0, misses: 0 };
+
+/** Reset the lookup cache and hit/miss counters. For tests. */
+export function resetAddressBookLookupCacheForTest(): void {
+  lookupCache = new WeakMap<StorageLike, LookupCacheEntry>();
+  lookupStats = { hits: 0, misses: 0 };
+}
+
+/** Lookup cache counters. For tests and diagnostics. */
+export function addressBookLookupStatsForTest(): { hits: number; misses: number } {
+  return { ...lookupStats };
+}
+
 /** Watch for contact changes made anywhere in this tab (add, edit, delete, import). */
 export function subscribeAddressBook(listener: () => void): () => void {
   listeners.add(listener);
@@ -437,10 +463,25 @@ export function lookupLabel(
   storage: StorageLike | null = defaultStorage(),
 ): string | null {
   const trimmed = address.trim();
-  if (trimmed === "") return null;
-  return (
-    loadAddressBook(storage).find((contact) => sameAddress(contact.address, trimmed))?.label ?? null
-  );
+  if (trimmed === "" || storage === null) return null;
+  let raw: string | null;
+  try {
+    raw = storage.getItem(ADDRESS_BOOK_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+  const cached = lookupCache.get(storage);
+  if (cached && cached.raw === raw) {
+    lookupStats.hits += 1;
+    return cached.labels.get(trimmed) ?? null;
+  }
+  lookupStats.misses += 1;
+  const labels = new Map<string, string>();
+  for (const contact of loadAddressBook(storage)) {
+    labels.set(contact.address.trim(), contact.label);
+  }
+  lookupCache.set(storage, { raw, labels });
+  return labels.get(trimmed) ?? null;
 }
 
 /* -------------------------------------------------------------------------- */

@@ -1,6 +1,12 @@
 "use client";
 
-import type { AssetCapImportPreview, AssetCapPreviewChange } from "../lib/guard/assetCapsCsv.ts";
+import { memo, useMemo } from "react";
+import type {
+  AssetCapImportPreview,
+  AssetCapPreviewAccepted,
+  AssetCapPreviewChange,
+  AssetCapPreviewRejected,
+} from "../lib/guard/assetCapsCsv.ts";
 
 const CHANGE_COPY: Record<AssetCapPreviewChange, { label: string; pill: string }> = {
   added: { label: "New asset", pill: "ok" },
@@ -8,9 +14,82 @@ const CHANGE_COPY: Record<AssetCapPreviewChange, { label: string; pill: string }
   unchanged: { label: "No change", pill: "" },
 };
 
+const BACKDROP_STYLE = { marginTop: 14 } as const;
+const TITLE_STYLE = { marginTop: 0 } as const;
+const REJECTION_LIST_STYLE = { margin: "4px 0 0 16px", padding: 0 } as const;
+
 function capSummary(row: { maxCapStroops: string; symbol: string } | null): string {
   return row === null ? "—" : `${row.maxCapStroops} ${row.symbol}`;
 }
+
+/**
+ * Accepted rows only re-render when the preview's accepted list changes, not
+ * when the modal's `busy` flag or callbacks change (#766).
+ */
+const AcceptedRows = memo(function AcceptedRows({
+  accepted,
+}: {
+  accepted: AssetCapPreviewAccepted[];
+}) {
+  return (
+    <div className="scrolly">
+      <table className="asset-caps csv-preview-table">
+        <thead>
+          <tr>
+            <th>Row</th>
+            <th>Asset contract</th>
+            <th>Change</th>
+            <th>Before</th>
+            <th>After</th>
+          </tr>
+        </thead>
+        <tbody>
+          {accepted.map((entry) => {
+            const copy = CHANGE_COPY[entry.change];
+            return (
+              <tr key={`${entry.rowNumber}-${entry.row.assetContractAddress}`}>
+                <td className="mono tiny">{entry.rowNumber}</td>
+                <td>
+                  <span className="mono tiny breakable">{entry.row.assetContractAddress}</span>
+                </td>
+                <td>
+                  <span className={`pill ${copy.pill}`.trim()}>{copy.label}</span>
+                </td>
+                <td className="mono tiny">{capSummary(entry.before)}</td>
+                <td className="mono tiny">
+                  {entry.row.maxCapStroops} {entry.row.symbol}
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+});
+
+/** Rejected rows are likewise isolated from unrelated modal state changes (#766). */
+const RejectedRows = memo(function RejectedRows({
+  rejected,
+}: {
+  rejected: AssetCapPreviewRejected[];
+}) {
+  return (
+    <ul className="csv-preview-rejections">
+      {rejected.map((entry) => (
+        <li key={`rejected-${entry.rowNumber}`} className="error tiny">
+          <span className="t">Row {entry.rowNumber}</span>
+          {entry.raw && <span className="mono muted breakable">{entry.raw}</span>}
+          <ul style={REJECTION_LIST_STYLE}>
+            {entry.errors.map((error) => (
+              <li key={error}>{error}</li>
+            ))}
+          </ul>
+        </li>
+      ))}
+    </ul>
+  );
+});
 
 /**
  * The review step for a bulk asset-cap import (issue #360).
@@ -21,8 +100,14 @@ function capSummary(row: { maxCapStroops: string; symbol: string } | null): stri
  * the dialog leaves the policy draft exactly as it was. The canonical contract
  * address is always shown next to the friendly symbol, and no input field is
  * written from the file until `onApply` runs.
+ *
+ * Render cost (#766): the modal is memoised; large accepted/rejected lists are
+ * rendered by memoised child components keyed on their arrays, and the
+ * duplicate explanation is built once per `preview` with `useMemo`. Toggling
+ * `busy` or re-rendering the form behind the modal no longer re-maps every row.
+ * The dirty/apply check is precomputed alongside the totals.
  */
-export function CsvImportPreview({
+export const CsvImportPreview = memo(function CsvImportPreview({
   preview,
   busy = false,
   onApply,
@@ -34,7 +119,24 @@ export function CsvImportPreview({
   onCancel: () => void;
 }) {
   const { totals } = preview;
-  const canApply = !busy && totals.accepted > 0;
+  const canApply = useMemo(() => !busy && totals.accepted > 0, [busy, totals.accepted]);
+  const duplicateSummary = useMemo(
+    () =>
+      preview.duplicateAssets
+        .map(
+          (duplicate) =>
+            `${duplicate.assetContractAddress.slice(0, 8)}… on row ${duplicate.rowNumber} (first on row ${duplicate.firstRowNumber})`,
+        )
+        .join(", "),
+    [preview.duplicateAssets],
+  );
+  const applyLabel = useMemo(
+    () =>
+      busy
+        ? "Applying…"
+        : `Apply ${totals.accepted} accepted row${totals.accepted === 1 ? "" : "s"}`,
+    [busy, totals.accepted],
+  );
 
   return (
     <div className="modal-backdrop" role="presentation" onClick={onCancel}>
@@ -45,7 +147,7 @@ export function CsvImportPreview({
         aria-labelledby="csv-preview-title"
         onClick={(event) => event.stopPropagation()}
       >
-        <h2 id="csv-preview-title" style={{ marginTop: 0 }}>
+        <h2 id="csv-preview-title" style={TITLE_STYLE}>
           Review asset-cap import
         </h2>
         <p className="tiny muted">
@@ -72,85 +174,30 @@ export function CsvImportPreview({
             No row can be applied. Fix the rejected rows in the source file and import it again.
           </p>
         ) : (
-          <div className="scrolly">
-            <table className="asset-caps csv-preview-table">
-              <thead>
-                <tr>
-                  <th>Row</th>
-                  <th>Asset contract</th>
-                  <th>Change</th>
-                  <th>Before</th>
-                  <th>After</th>
-                </tr>
-              </thead>
-              <tbody>
-                {preview.accepted.map((entry) => {
-                  const copy = CHANGE_COPY[entry.change];
-                  return (
-                    <tr key={`${entry.rowNumber}-${entry.row.assetContractAddress}`}>
-                      <td className="mono tiny">{entry.rowNumber}</td>
-                      <td>
-                        <span className="mono tiny breakable">
-                          {entry.row.assetContractAddress}
-                        </span>
-                      </td>
-                      <td>
-                        <span className={`pill ${copy.pill}`.trim()}>{copy.label}</span>
-                      </td>
-                      <td className="mono tiny">{capSummary(entry.before)}</td>
-                      <td className="mono tiny">
-                        {entry.row.maxCapStroops} {entry.row.symbol}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+          <AcceptedRows accepted={preview.accepted} />
         )}
 
         {preview.rejected.length > 0 && (
           <>
             <h3>Rejected rows</h3>
-            <ul className="csv-preview-rejections">
-              {preview.rejected.map((entry) => (
-                <li key={`rejected-${entry.rowNumber}`} className="error tiny">
-                  <span className="t">Row {entry.rowNumber}</span>
-                  {entry.raw && <span className="mono muted breakable">{entry.raw}</span>}
-                  <ul style={{ margin: "4px 0 0 16px", padding: 0 }}>
-                    {entry.errors.map((error) => (
-                      <li key={error}>{error}</li>
-                    ))}
-                  </ul>
-                </li>
-              ))}
-            </ul>
+            <RejectedRows rejected={preview.rejected} />
           </>
         )}
 
         {preview.duplicateAssets.length > 0 && (
           <p className="tiny muted">
-            Duplicate assets are rejected rather than merged into one row:{" "}
-            {preview.duplicateAssets
-              .map(
-                (duplicate) =>
-                  `${duplicate.assetContractAddress.slice(0, 8)}… on row ${duplicate.rowNumber} (first on row ${duplicate.firstRowNumber})`,
-              )
-              .join(", ")}
-            .
+            Duplicate assets are rejected rather than merged into one row: {duplicateSummary}.
           </p>
         )}
 
-        <div className="row" style={{ marginTop: 14 }}>
+        <div className="row" style={BACKDROP_STYLE}>
           <button
             type="button"
             onClick={onApply}
             disabled={!canApply}
             title={!canApply ? "There are no accepted rows to apply." : undefined}
           >
-            {busy
-              ? "Applying…"
-              : `Apply ${totals.accepted} accepted row${totals.accepted === 1 ? "" : "s"}`}
+            {applyLabel}
           </button>
           <button type="button" className="secondary" onClick={onCancel}>
             Cancel
@@ -159,4 +206,4 @@ export function CsvImportPreview({
       </div>
     </div>
   );
-}
+});

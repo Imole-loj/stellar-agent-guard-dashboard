@@ -15,11 +15,20 @@
  * numbers are IEEE doubles, so writing them as numbers would silently round
  * large values, and an audit log must not change the figures it records.
  *
+ * Every *event* time is canonical ISO-8601 UTC at second precision — the same
+ * form the CSV/JSON export uses, so one instant is written the same way in
+ * every machine-readable file this console produces (issue #318). The header's
+ * `exportedAt` is the exception and keeps its milliseconds on purpose: it
+ * stamps when this export ran, not when something happened on chain, and it is
+ * the field that distinguishes two same-second exports of the same feed.
+ *
  * Pure functions only: the component does the download, and tests can check
  * the exact bytes.
  */
 
+import { redactDiagnostics } from "./inputSanitizer.ts";
 import { toHex } from "./scval.ts";
+import { canonicalUtc } from "./time.ts";
 import type { TelemetryEvent } from "./telemetry.ts";
 import { EMPTY_TELEMETRY_FILTER, type TelemetryFilter } from "./telemetryExport.ts";
 
@@ -85,7 +94,10 @@ export interface AuditEventRecord {
   contractId: string | null;
   /** Decimal string; see the module note on 64-bit integers. */
   ledger: string | null;
-  /** When the ledger closed, or, for a diagnostic that never reached a ledger, when this console decoded it. */
+  /**
+   * When the ledger closed, or, for a diagnostic that never reached a ledger, when this console decoded it.
+   * Canonical ISO-8601 UTC; `null` when neither is known.
+   */
   timestamp: string | null;
   timestampSource: "ledger_close" | "observed" | null;
   ledgerClosedAt: string | null;
@@ -102,9 +114,86 @@ export interface AuditEventRecord {
   } | null;
 }
 
+/**
+/**
+ * One event time in the export's canonical form, or `null` when it is absent.
+ *
+ * `canonicalUtc` renders absence as the empty string because the CSV writes an
+ * empty cell; this format writes JSON `null`, so the two spellings are kept
+ * apart here rather than leaking an empty string into a nullable field.
+ */
+function nullableUtc(value: string | null | undefined): string | null {
+  const canonical = canonicalUtc(value);
+  return canonical === "" ? null : canonical;
+}
+
+/**
+ * The audit record's fields, in the order `toAuditRecord` writes them.
+ *
+ * Named here because the export preview has to state them, and a preview that
+ * retyped the list would drift the moment a field was added. Both lists are
+ * checked against the record types at compile time by
+ * `AUDIT_FIELDS_ARE_COMPLETE`, so adding a field to `AuditEventRecord` without
+ * naming it here fails the type-check gate rather than quietly exporting an
+ * undocumented column.
+ */
+export const AUDIT_EVENT_FIELDS = [
+  "record",
+  "kind",
+  "topic",
+  "verdict",
+  "reason",
+  "source",
+  "contractId",
+  "ledger",
+  "timestamp",
+  "timestampSource",
+  "ledgerClosedAt",
+  "observedAt",
+  "transactionHash",
+  "data",
+  "raw",
+] as const satisfies readonly (keyof AuditEventRecord)[];
+
+export const AUDIT_HEADER_FIELDS = [
+  "record",
+  "schema",
+  "exportedAt",
+  "guard",
+  "network",
+  "scope",
+  "filter",
+  "eventCount",
+  "bufferedCount",
+  "latestLedger",
+  "demo",
+] as const satisfies readonly (keyof AuditHeader)[];
+
+/** Non-`never` only while both lists name exactly the fields they describe. */
+type UnnamedAuditFields =
+  | Exclude<(typeof AUDIT_EVENT_FIELDS)[number], keyof AuditEventRecord>
+  | Exclude<keyof AuditEventRecord, (typeof AUDIT_EVENT_FIELDS)[number]>
+  | Exclude<(typeof AUDIT_HEADER_FIELDS)[number], keyof AuditHeader>
+  | Exclude<keyof AuditHeader, (typeof AUDIT_HEADER_FIELDS)[number]>;
+
+export const AUDIT_FIELDS_ARE_COMPLETE: [UnnamedAuditFields] extends [never]
+  ? true
+  : { error: "the audit field lists no longer match the audit records" } = true;
+
+/**
+ * Redact secret-shaped values (secret seeds, URL credentials, bearer tokens)
+ * anywhere inside a JSON-safe value, keeping its structure. The decoded event
+ * body can carry free text, and an audit log is a file that leaves the
+ * browser (issue #547).
+ */
+function redactJson(value: unknown): unknown {
+  return JSON.parse(redactDiagnostics(JSON.stringify(value ?? null))) as unknown;
+}
+
 export function toAuditRecord(event: TelemetryEvent): AuditEventRecord {
-  const observedAt = event.observedAt ?? null;
-  const timestamp = event.ledgerClosedAt ?? observedAt;
+  const observedAt = nullableUtc(event.observedAt);
+  const ledgerClosedAt = nullableUtc(event.ledgerClosedAt);
+  const timestamp = ledgerClosedAt ?? observedAt;
   return {
     record: "guard_event",
     kind: event.kind,
@@ -115,11 +204,11 @@ export function toAuditRecord(event: TelemetryEvent): AuditEventRecord {
     contractId: event.contractId,
     ledger: event.ledger === null || event.ledger === undefined ? null : String(event.ledger),
     timestamp,
-    timestampSource: event.ledgerClosedAt ? "ledger_close" : observedAt ? "observed" : null,
-    ledgerClosedAt: event.ledgerClosedAt,
+    timestampSource: ledgerClosedAt ? "ledger_close" : observedAt ? "observed" : null,
+    ledgerClosedAt,
     observedAt,
     transactionHash: event.transactionHash,
-    data: toJsonSafe(event.data),
+    data: redactJson(toJsonSafe(event.data)),
     raw: event.raw
       ? {
           eventId: event.raw.eventId,

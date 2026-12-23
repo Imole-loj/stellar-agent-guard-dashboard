@@ -51,3 +51,68 @@ describe("formatStroopsWithUnit / formatRawStroops", () => {
     );
   });
 });
+
+describe("formatStroops edge and error paths", () => {
+  it("trims surrounding whitespace and accepts leading zeros in strings", () => {
+    assert.equal(formatStroops("  10000000  "), "1.0000000");
+    assert.equal(formatStroops("00010000000"), "1.0000000");
+    assert.equal(formatStroops("0"), "0.0000000");
+  });
+
+  it("pads the fraction and groups at thousand boundaries", () => {
+    assert.equal(formatStroops(1_000_000_001n), "100.0000001");
+    assert.equal(formatStroops(999n, { decimals: 0 }), "999");
+    assert.equal(formatStroops(1000n, { decimals: 0 }), "1,000");
+    assert.equal(formatStroops(1_000_000n, { decimals: 0 }), "1,000,000");
+    assert.equal(formatStroops(5n, { decimals: 2 }), "0.05");
+  });
+
+  it("rejects empty, signed, decimal and exponent strings", () => {
+    // Actual behaviour is a thrown RangeError (typed error), not a returned
+    // error value — pinned here as implemented.
+    for (const bad of ["", "   ", "+100", "1.5", "1e7", "1,000", "--1", "0x10"]) {
+      assert.throws(() => formatStroops(bad), RangeError, JSON.stringify(bad));
+    }
+  });
+
+  it("rejects negative values in every input form", () => {
+    assert.throws(() => formatStroops(-1), RangeError);
+    assert.throws(() => formatStroops("-1"), RangeError);
+    assert.throws(() => formatStroops(" -10000000 "), RangeError);
+  });
+
+  it("rejects non-finite and non-integer numbers", () => {
+    for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -0.5]) {
+      assert.throws(() => formatStroops(bad), RangeError, String(bad));
+    }
+  });
+
+  it("rejects invalid decimals options", () => {
+    for (const decimals of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      assert.throws(() => formatStroops(1n, { decimals }), RangeError, String(decimals));
+    }
+  });
+
+  it("error messages name the offending input", () => {
+    assert.throws(() => formatStroops("abc"), /stroops must be an integer string, got abc/);
+    assert.throws(() => formatStroops(-1n), /stroops must be non-negative/);
+    assert.throws(() => formatStroops(1n, { decimals: -1 }), /decimals must be/);
+  });
+});
+
+describe("formatStroopsWithUnit / formatRawStroops edge paths", () => {
+  it("renders zero and one stroop in both forms", () => {
+    assert.equal(formatStroopsWithUnit(0n), "0.0000000 XLM");
+    assert.equal(formatRawStroops(0n), "0 stroops");
+    assert.equal(formatRawStroops(1n), "1 stroops");
+    assert.equal(formatRawStroops(" 1000 "), "1,000 stroops");
+  });
+
+  it("propagates RangeError for invalid input instead of rendering", () => {
+    assert.throws(() => formatStroopsWithUnit(-1n), RangeError);
+    assert.throws(() => formatStroopsWithUnit("nope"), RangeError);
+    assert.throws(() => formatRawStroops(-1n), RangeError);
+    assert.throws(() => formatRawStroops(1.5), RangeError);
+    assert.throws(() => formatRawStroops(""), RangeError);
+  });
+});

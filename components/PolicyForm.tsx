@@ -1,15 +1,25 @@
 "use client";
 
-import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from "react";
 import { useFormValidation } from "../lib/guard/useFormValidation.ts";
 import type { PolicyDraft } from "../lib/guard/policyForm.ts";
 import {
   EMPTY_DRAFT,
+  POLICY_DEFAULT_NOTES,
+  POLICY_FIELD_LABELS,
   buildPolicyConfig,
   describeDraft,
   draftFromConfig,
   policyDraftsEqual,
+  policyFieldInputId,
   validatePolicyDraftFields,
+  type PolicyDefaultNote,
 } from "../lib/guard/policyForm.ts";
 import { useUnsavedChangesWarning } from "../lib/guard/useUnsavedChangesWarning.ts";
 import {
@@ -21,7 +31,13 @@ import {
   type SecurityProfile,
 } from "../lib/guard/presets.ts";
 import { installPolicy, revokePolicy } from "../lib/guard/guardOps.ts";
-import { validatePolicy } from "../lib/guard/chain.ts";
+import { readTokenBalance, validatePolicy } from "../lib/guard/chain.ts";
+import {
+  assessAssetCapBalance,
+  ASSET_BALANCE_FRESHNESS_MS,
+  isAssetBalanceFresh,
+  type AssetBalanceReading,
+} from "../lib/guard/assetBalance.ts";
 import {
   preflightDecision,
   type PolicyRuleGuidance,
@@ -29,9 +45,15 @@ import {
 } from "../lib/guard/policyPreflight.ts";
 import { historyShortcut, useHistoryState } from "../lib/guard/useHistoryState.ts";
 import { usePwaActivity } from "../lib/guard/usePwaActivity.ts";
+import { useModalFocus } from "../lib/guard/useModalFocus.ts";
 import { computePolicyDiff, type PolicyDiff } from "../lib/guard/policyDiff.ts";
 import { PolicyDiffModal } from "./PolicyDiffModal.tsx";
+import { PolicyComparisonModal } from "./PolicyComparisonModal.tsx";
+import { PolicyReviewPrintView } from "./PolicyReviewPrintView.tsx";
 import type { InvokeResult } from "../lib/guard/submit.ts";
+import { previewAuthorizationSummary } from "../lib/guard/submit.ts";
+import type { AuthorizationContext } from "../lib/guard/authorizationSummary.ts";
+import { NETWORK } from "../lib/guard/network.ts";
 import {
   policyConfirmed,
   policyFailed,
@@ -49,7 +71,9 @@ import {
   type AssetCapChange,
   type AssetCapImportPreview,
 } from "../lib/guard/assetCapsCsv.ts";
+import { screenDraft, screenKey } from "../lib/guard/securityChecker.ts";
 import { useGuard } from "./GuardProvider.tsx";
+import { MaliciousAddressModal } from "./MaliciousAddressModal.tsx";
 import { ErrorBlock, ScopeNotice, WarningBanner, short, starLink } from "./bits.tsx";
 import { ProtocolFunctionSelector } from "./ProtocolFunctionSelector.tsx";
 import { CsvImportPreview } from "./CsvImportExport.tsx";
@@ -58,9 +82,9 @@ import {
   compareTokenMetadata,
   describeAssetCapMetadata,
   fetchTokenMetadata,
+  formatTokenAmount,
   type TokenMetadata,
 } from "../lib/guard/tokenMetadata.ts";
-import { NETWORK } from "../lib/guard/network.ts";
 import { classifyFailure } from "../lib/guard/recoveryGuidance.ts";
 import { RecoveryGuidanceBlock } from "./RecoveryGuidance.tsx";
 import { writeControlState } from "../lib/guard/observerMode.ts";
@@ -75,6 +99,14 @@ import {
 } from "../lib/guard/guardScoped.ts";
 import { useToast } from "../lib/guard/useToast.ts";
 import { exportPolicyDraft, importPolicyFromJson } from "../lib/guard/policySchema.ts";
+import {
+  allowlistNoteEntries,
+  allowlistNoteKey,
+  loadAllowlistNotes,
+  saveAllowlistNotes,
+  type AllowlistNoteKind,
+  type AllowlistNotes,
+} from "../lib/guard/policyNotes.ts";
 
 /**
  * The no-code configurator.
@@ -88,12 +120,26 @@ type PolicyOutcome =
   { kind: "invalid"; issues: string[] } | { kind: "invoked"; result: InvokeResult };
 
 /**
- * What an operator approved: the draft as it stood, and the diff they were shown
- * (none for an export, which writes nothing). It is bound to the guard it was
- * produced for, so it can only ever be spent on that guard.
+ * What an operator approved: the draft as it stood, the diff they were shown
+ * (none for an export, which writes nothing), and the authorization copy they
+ * confirmed next to it. It is bound to the guard it was produced for, so it can
+ * only ever be spent on that guard.
+ *
+ * The authorization travels inside the approval instead of being re-read from the
+ * panel's props when the write runs (issue #343), so what the pipeline checks is
+ * literally what was on screen. A guard, wallet or network that moved while the
+ * dialog was open produces a transaction that no longer matches that copy, and the
+ * write is refused before the wallet is prompted.
  */
-type PolicyApproval = ScopeBound<{ draft: PolicyDraft; diff: PolicyDiff | null }>;
+type PolicyApproval = ScopeBound<{
+  draft: PolicyDraft;
+  diff: PolicyDiff | null;
+  authorization: AuthorizationContext | null;
+}>;
 type PolicyImportApproval = ScopeBound<PolicyDraft>;
+type AssetBalanceState =
+  { kind: "success"; reading: AssetBalanceReading } | { kind: "error"; error: string };
+type ScopedPolicyNotes = { scope: GuardScope; notes: AllowlistNotes };
 
 /** Speak a policy write's outcome, with the reason when it did not land. */
 function speakPolicy(operation: PolicyOperation, reason: string, guard?: string): void {
@@ -188,16 +234,23 @@ export function PolicyForm() {
   const [assetMetadata, setAssetMetadata] = useState<Record<string, TokenMetadata | null>>({});
   const [metadataRefreshing, setMetadataRefreshing] = useState<Record<string, boolean>>({});
   const [metadataNotice, setMetadataNotice] = useState<string | null>(null);
+  const [assetBalances, setAssetBalances] = useState<Record<string, AssetBalanceState>>({});
+  const [balanceRefreshing, setBalanceRefreshing] = useState<Record<string, boolean>>({});
+  const [balanceFreshnessTick, setBalanceFreshnessTick] = useState(0);
   const assetMetadataRef = useRef(assetMetadata);
   useEffect(() => {
     assetMetadataRef.current = assetMetadata;
   }, [assetMetadata]);
   const metadataInFlight = useRef(new Set<string>());
+  const balanceInFlight = useRef(new Set<string>());
   // A preset is applied in two steps: choosing one stages it here, and the
   // confirmation dialog applies it. The draft is never replaced by a stray
   // change event on the select.
   const [pendingPreset, setPendingPreset] = useState<PolicyPreset | null>(null);
   const [pendingPolicyImport, setPendingPolicyImport] = useState<PolicyImportApproval | null>(null);
+  const [revealedIssueField, setRevealedIssueField] = useState<keyof PolicyDraft | null>(null);
+  const [showProfileComparison, setShowProfileComparison] = useState(false);
+  const [showPrintReview, setShowPrintReview] = useState(false);
   // ── Which guard everything on this form belongs to ──────────────────────
   // The active guard is shared application context: the operator, another tab or
   // a link can change it while a draft, an approval or a write is still live.
@@ -211,12 +264,47 @@ export function PolicyForm() {
   const nowScope = () => guardScope(guardRef.current);
   // The guard (and network) the unsaved draft was started for.
   const [draftScope, setDraftScope] = useState<GuardScope | null>(null);
+  const [policyNotesState, setPolicyNotesState] = useState<ScopedPolicyNotes | null>(null);
   // An unsaved draft that belongs to a different guard than the one now selected.
   // It is held, not applied and not dropped: the operator discards it explicitly
   // or switches back to it.
   const draftForOtherGuard =
     draft !== null && draftScope !== null && !sameGuardScope(draftScope, activeScope);
   const [seenScope, setSeenScope] = useState<GuardScope>(activeScope);
+  const activeGuard = activeScope.guard;
+  const activeNetwork = activeScope.network;
+  const policyNotes =
+    policyNotesState !== null && sameGuardScope(policyNotesState.scope, activeScope)
+      ? policyNotesState.notes
+      : {};
+  useEffect(() => {
+    const timer = window.setTimeout(
+      () =>
+        setPolicyNotesState({
+          scope: { guard: activeGuard, network: activeNetwork },
+          notes: activeGuard ? loadAllowlistNotes(activeNetwork, activeGuard) : {},
+        }),
+      0,
+    );
+    return () => window.clearTimeout(timer);
+  }, [activeGuard, activeNetwork]);
+
+  useEffect(() => {
+    const readings = Object.values(assetBalances).filter(
+      (state): state is Extract<AssetBalanceState, { kind: "success" }> =>
+        state.kind === "success" && isAssetBalanceFresh(state.reading),
+    );
+    if (readings.length === 0) return;
+    const nextExpiry = Math.min(
+      ...readings.map((state) => state.reading.fetchedAt + ASSET_BALANCE_FRESHNESS_MS - Date.now()),
+    );
+    if (nextExpiry <= 0) return;
+    const timer = window.setTimeout(
+      () => setBalanceFreshnessTick((tick) => tick + 1),
+      nextExpiry + 1,
+    );
+    return () => window.clearTimeout(timer);
+  }, [assetBalances, balanceFreshnessTick]);
   if (!sameGuardScope(seenScope, activeScope)) {
     // The guard changed. Everything that was produced for the previous one — the
     // open approval, its outcome and error, a staged preset — is invalidated
@@ -229,14 +317,30 @@ export function PolicyForm() {
     setPreflightIssue(null);
     setPendingPreset(null);
     setPendingPolicyImport(null);
+    setShowPrintReview(false);
+    setShowProfileComparison(false);
     setAssetCapChanges({});
   }
   const approval = valueInScope(pendingApproval, activeScope);
   const policyImportApproval = valueInScope(pendingPolicyImport, activeScope);
 
+  /**
+   * What was installed when the current draft was started, as a comparable key.
+   * When the chain moves on underneath an open draft — another tab, or another
+   * operator, installs a policy — the draft is kept as typed and the change is
+   * reported, never silently merged or overwritten (issue #542).
+   */
+  const [draftBaseKey, setDraftBaseKey] = useState<string | null>(null);
+  // Set when this tab's own install lands: the next chain read is the policy
+  // this draft just installed, so it becomes the draft's new base rather than
+  // being reported as a change made elsewhere.
+  const [rebaseDraft, setRebaseDraft] = useState(false);
+
   /** Replace the draft. Refused while the draft belongs to another guard. */
   function setDraft(next: PolicyDraft | null) {
     if (draftForOtherGuard) return;
+    if (next === null) setDraftBaseKey(null);
+    else if (draft === null) setDraftBaseKey(installedKey);
     pushDraft(next);
     setDraftScope(next === null ? null : activeScope);
     setPreflightIssue(null);
@@ -245,6 +349,7 @@ export function PolicyForm() {
   /** Coalesced text edit. Refused while the draft belongs to another guard. */
   function editDraft(next: PolicyDraft) {
     if (draftForOtherGuard) return;
+    if (draft === null) setDraftBaseKey(installedKey);
     editDraftRaw(next);
     setDraftScope(activeScope);
     setPreflightIssue(null);
@@ -266,55 +371,16 @@ export function PolicyForm() {
 
   const confirmingPreset = pendingPreset !== null;
 
-  // Same focus discipline as the freeze dialog: move focus into the modal, keep
-  // Tab inside it, close on Escape, and return focus to the select afterwards.
-  useEffect(() => {
-    if (!confirmingPreset) return;
-    const dialog = presetDialog.current;
-    if (!dialog) return;
-
-    const focusables = () =>
-      Array.from(
-        dialog.querySelectorAll<HTMLElement>(
-          'button:not([disabled]), input:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])',
-        ),
-      );
-
-    dialog.focus();
-
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        setPendingPreset(null);
-        return;
-      }
-      if (event.key !== "Tab") return;
-      const items = focusables();
-      if (items.length === 0) {
-        event.preventDefault();
-        dialog.focus();
-        return;
-      }
-      const first = items[0]!;
-      const last = items[items.length - 1]!;
-      const active = document.activeElement as HTMLElement | null;
-      const inside = active !== null && dialog.contains(active);
-      if (event.shiftKey && (active === first || !inside)) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && (active === last || !inside)) {
-        event.preventDefault();
-        first.focus();
-      }
-    };
-
-    document.addEventListener("keydown", onKeyDown, true);
-    return () => {
-      document.removeEventListener("keydown", onKeyDown, true);
-      // eslint-disable-next-line react-hooks/exhaustive-deps -- deliberate late ref read, see PanicPanel
-      presetSelect.current?.focus();
-    };
-  }, [confirmingPreset]);
+  // Same focus discipline as the freeze dialog (shared hook): move focus into
+  // the modal, keep Tab inside it, close on Escape, and return focus to the
+  // select afterwards. The hook's dialog stack keeps this trap inert while a
+  // dialog above it (e.g. the secret-key alert) owns the keyboard.
+  useModalFocus({
+    open: confirmingPreset,
+    containerRef: presetDialog,
+    returnFocusRef: presetSelect,
+    onDismiss: () => setPendingPreset(null),
+  });
 
   function applyPreset(preset: PolicyPreset) {
     setDraft(draftFromPreset(preset));
@@ -324,15 +390,39 @@ export function PolicyForm() {
     setPendingPreset(null);
   }
 
+  // The flagged-address gate (issue #146). A hit on the embedded warning registry
+  // must not reach a signature prompt, so a submit is intercepted and turned into
+  // the warning modal until the operator has cleared both of its gates.
+  //
+  // `clearedKey` rather than a boolean, because consent is to a specific list of
+  // addresses: confirming the policy above and then appending another flagged
+  // address re-arms the gate instead of riding in on the earlier approval.
+  const [clearedKey, setClearedKey] = useState<string | null>(null);
+  const [pendingAction, setPendingAction] = useState<null | { exportOnly: boolean }>(null);
+  const submitRef = useRef<HTMLButtonElement>(null);
+
   // Editing starts from the policy that is actually installed, not from an empty
   // form that looks like a reset. With nothing installed yet, it starts empty.
   const installedDraft =
     snapshot?.policy.ok && snapshot.policy.value !== null
       ? draftFromConfig(snapshot.policy.value)
       : EMPTY_DRAFT;
+  const installedKey = JSON.stringify(installedDraft);
   // A draft for another guard is never shown as this guard's form: the form falls
   // back to what is actually installed here.
   const effective = draft !== null && !draftForOtherGuard ? draft : installedDraft;
+  if (rebaseDraft && snapshot?.policy.ok === true && draftBaseKey !== installedKey) {
+    setDraftBaseKey(installedKey);
+    setRebaseDraft(false);
+  }
+  // The installed policy changed since this draft was started.
+  const chainChangedUnderDraft =
+    !rebaseDraft &&
+    draft !== null &&
+    !draftForOtherGuard &&
+    draftBaseKey !== null &&
+    snapshot?.policy.ok === true &&
+    draftBaseKey !== installedKey;
 
   // Metadata reads follow the addresses actually present in the draft. The key
   // is sorted and de-duplicated so reordering rows does not trigger a re-read.
@@ -343,6 +433,12 @@ export function PolicyForm() {
   ]
     .sort()
     .join(",");
+  const assetBalanceContracts = [
+    ...new Set(
+      effective.assetCaps.map((row) => row.assetContractAddress.trim()).filter(isContractAddress),
+    ),
+  ];
+  const assetBalanceKey = assetBalanceContracts.sort().join(",");
 
   useEffect(() => {
     const addresses = assetMetadataKey === "" ? [] : assetMetadataKey.split(",");
@@ -401,8 +497,66 @@ export function PolicyForm() {
     }
   }
 
+  const refreshAssetBalance = useCallback(
+    async (contractId: string) => {
+      const key = scopedBalanceKey(NETWORK.name, guard, contractId);
+      if (!guard || balanceInFlight.current.has(key)) return;
+      balanceInFlight.current.add(key);
+      setBalanceRefreshing((current) => ({ ...current, [key]: true }));
+      try {
+        const result = await readTokenBalance(server, contractId, guard);
+        if (result.ok) {
+          setAssetBalances((current) => ({
+            ...current,
+            [key]: {
+              kind: "success",
+              reading: { balanceStroops: result.value, fetchedAt: Date.now() },
+            },
+          }));
+        } else {
+          setAssetBalances((current) => ({
+            ...current,
+            [key]: { kind: "error", error: result.error },
+          }));
+        }
+      } catch (caught) {
+        const detail = caught instanceof Error ? caught.message : String(caught);
+        setAssetBalances((current) => ({ ...current, [key]: { kind: "error", error: detail } }));
+      } finally {
+        balanceInFlight.current.delete(key);
+        setBalanceRefreshing((current) => ({ ...current, [key]: false }));
+      }
+    },
+    [guard, server],
+  );
+
+  useEffect(() => {
+    if (!guard || assetBalanceKey === "") return;
+    const contracts = assetBalanceKey.split(",");
+    const timer = window.setTimeout(() => {
+      for (const contractId of contracts) {
+        const key = scopedBalanceKey(NETWORK.name, guard, contractId);
+        const state = assetBalances[key];
+        if (
+          !balanceInFlight.current.has(key) &&
+          (state === undefined || (state.kind === "success" && !isAssetBalanceFresh(state.reading)))
+        ) {
+          void refreshAssetBalance(contractId);
+        }
+      }
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [assetBalanceKey, assetBalances, guard, refreshAssetBalance]);
+
   const validation = buildPolicyConfig(effective);
   const issues = validation.ok ? [] : validation.issues;
+
+  // Screened during render, like the validation above it, so the warning and the
+  // disabled state can never disagree about what the draft contains.
+  const screen = screenDraft(effective);
+  const screenFingerprint = screenKey(effective);
+  const awaitingOverride = screen.flagged && clearedKey !== screenFingerprint;
+
   const fieldErrors = useFormValidation(effective, validatePolicyDraftFields);
   // A draft that has been typed back to exactly what is installed loses
   // nothing on navigation, so it is not unsaved work. Held drafts for another
@@ -455,6 +609,46 @@ export function PolicyForm() {
 
   function updateAssetCaps(next: PolicyDraft["assetCaps"], mode: "commit" | "text" = "commit") {
     set("assetCaps", next, mode);
+  }
+
+  function updateAllowlistNote(kind: AllowlistNoteKind, entry: string, note: string) {
+    const currentNotes =
+      policyNotesState !== null && sameGuardScope(policyNotesState.scope, activeScope)
+        ? policyNotesState.notes
+        : activeScope.guard
+          ? loadAllowlistNotes(activeScope.network, activeScope.guard)
+          : {};
+    const next = { ...currentNotes, [allowlistNoteKey(kind, entry)]: note };
+    setPolicyNotesState({ scope: activeScope, notes: next });
+    if (activeScope.guard) saveAllowlistNotes(activeScope.network, activeScope.guard, next);
+  }
+
+  function renderAllowlistNotes(kind: AllowlistNoteKind, text: string, label: string) {
+    const entries = allowlistNoteEntries(text, kind);
+    if (entries.length === 0) return null;
+    return (
+      <div className="field allowlist-notes">
+        <span className="lbl">{label} purpose notes (optional, local only)</span>
+        {entries.map((entry) => {
+          const noteKey = allowlistNoteKey(kind, entry);
+          return (
+            <label className="field" key={noteKey}>
+              <span className="tiny mono breakable">{short(entry, 12, 8)}</span>
+              <input
+                aria-label={`Purpose note for ${kind} ${entry}`}
+                value={policyNotes[noteKey] ?? ""}
+                onChange={(event) => updateAllowlistNote(kind, entry, event.target.value)}
+                placeholder="Why is this entry allowed?"
+              />
+            </label>
+          );
+        })}
+        <span className="hint">
+          Saved in this browser for this guard and network only. Notes are not policy data and are
+          never submitted to the contract.
+        </span>
+      </div>
+    );
   }
 
   /**
@@ -541,6 +735,34 @@ export function PolicyForm() {
   }
 
   /**
+   * The single entry point for both policy-write buttons.
+   *
+   * A draft carrying a flagged address is diverted to the warning modal instead
+   * of reaching the wallet. XDR export is gated by the same path on purpose: an
+   * exported envelope is a policy update too, and it is the one an operator
+   * signs later on a hardware wallet, out of reach of this warning.
+   */
+  function requestSubmit(exportOnly: boolean) {
+    if (awaitingOverride) {
+      setPendingAction({ exportOnly });
+      return;
+    }
+    void submit(exportOnly);
+  }
+
+  function proceedDespiteFlaggedAddresses() {
+    const action = pendingAction;
+    if (!action) return;
+    setClearedKey(screenFingerprint);
+    setPendingAction(null);
+    void submit(action.exportOnly);
+  }
+
+  function cancelOverride() {
+    setPendingAction(null);
+  }
+
+  /**
    * A signed `set_policy` is what the guard enforces from then on, so an install
    * stops here to show the operator the diff first. Exporting XDR writes nothing
    * and needs no confirmation.
@@ -572,16 +794,29 @@ export function PolicyForm() {
       setPreflightIssue(null);
       const installed =
         snapshot?.policy.ok && snapshot.policy.value !== null ? snapshot.policy.value : null;
-      // The approval carries the draft it was shown for and the guard it is for.
+      // The approval carries the draft it was shown for, the guard it is for, and
+      // the authorization the operator read in the dialog. That summary is read out
+      // of a transaction built by the same builder the write will use, so "this
+      // account signs set_policy on this guard, on this network" is a fact about the
+      // envelope rather than a restatement of what the form thinks it is sending.
       setPendingApproval(
         bindToScope(activeScope, {
           draft: effective,
           diff: computePolicyDiff(installed, validation.config),
+          authorization: previewAuthorizationSummary({
+            contract: guard,
+            fn: "set_policy",
+            admin: wallet?.address ?? "",
+            passphrase: NETWORK.passphrase,
+          }),
         }),
       );
       return;
     }
-    await runInstall(true, bindToScope(activeScope, { draft: effective, diff: null }));
+    await runInstall(
+      true,
+      bindToScope(activeScope, { draft: effective, diff: null, authorization: null }),
+    );
   }
 
   /**
@@ -607,6 +842,11 @@ export function PolicyForm() {
             guard: target,
             draft: approved.value.draft,
             exportOnly,
+            // An install carries the summary the operator confirmed, including when
+            // that summary was `null` — nothing shown means nothing confirmed, and the
+            // pipeline refuses it rather than signing. An XDR export asks the wallet
+            // for no signature at all, so it has nothing to carry.
+            ...(exportOnly ? {} : { authorization: approved.value.authorization }),
           }),
       });
       if (run.kind === "stale") {
@@ -625,6 +865,7 @@ export function PolicyForm() {
       // nothing, so there is nothing for the other tabs to re-read. The event
       // names the guard that was written, not the one now on screen.
       if (result.kind === "invoked" && result.result.kind === "submitted") {
+        if (!exportOnly && sameGuardScope(approved.scope, nowScope())) setRebaseDraft(true);
         notifyTabs("POLICY_UPDATED", {
           guard: approvedGuard,
           payload: { operation: "set_policy" },
@@ -706,8 +947,16 @@ export function PolicyForm() {
     else redoEdit();
   }
 
+  function issueForField(field: keyof PolicyDraft): string | undefined {
+    return issues.find((issue) => issue.field === field)?.message;
+  }
+
+  function visibleError(field: keyof PolicyDraft): string | undefined {
+    return fieldErrors[field] ?? (revealedIssueField === field ? issueForField(field) : undefined);
+  }
+
   function validationAttributes(field: keyof PolicyDraft) {
-    const error = fieldErrors[field];
+    const error = visibleError(field);
     return {
       "aria-invalid": error ? true : undefined,
       "aria-describedby": error ? `policy-error-${field}` : undefined,
@@ -715,12 +964,25 @@ export function PolicyForm() {
   }
 
   function fieldError(field: keyof PolicyDraft) {
-    const error = fieldErrors[field];
+    const error = visibleError(field);
     return error ? (
       <span className="field-error tiny" id={`policy-error-${field}`} role="status">
         {error}
       </span>
     ) : null;
+  }
+
+  function focusIssue(field: keyof PolicyDraft): void {
+    const message = issueForField(field);
+    if (!message) return;
+    setRevealedIssueField(field);
+    document.getElementById(policyFieldInputId(field))?.focus();
+    announce(`${POLICY_FIELD_LABELS[field]}: ${message}`);
+  }
+
+  function defaultNote(field: keyof PolicyDraft) {
+    const note = POLICY_DEFAULT_NOTES.find((candidate) => candidate.field === field);
+    return note ? <PolicyDefaultNote note={note} /> : null;
   }
 
   return (
@@ -771,6 +1033,29 @@ export function PolicyForm() {
         </div>
       )}
 
+      {chainChangedUnderDraft && (
+        <div className="notice warn" role="status" data-testid="policy-changed-under-draft">
+          <strong>The installed policy changed while you were editing</strong>
+          <span className="tiny">
+            A new policy was installed on this guard (from another tab or another operator) after
+            you started this draft. Your edits are kept as you typed them and nothing was merged.
+            Review them against what is installed now before signing, or load the installed policy.
+          </span>
+          <div className="row" style={{ marginTop: 6 }}>
+            <button
+              className="secondary"
+              onClick={() => {
+                setDraft(null);
+                setAssetCapChanges({});
+              }}
+              disabled={busy}
+            >
+              Load the installed policy
+            </button>
+          </div>
+        </div>
+      )}
+
       {policyState === "default-deny" && (
         <WarningBanner
           title="Nothing is installed on this account yet"
@@ -809,6 +1094,15 @@ export function PolicyForm() {
           </button>
           <button className="secondary" type="button" onClick={exportPolicyJson} disabled={busy}>
             Export Policy JSON
+          </button>
+          <button
+            className="secondary"
+            type="button"
+            onClick={() => setShowProfileComparison(true)}
+            disabled={busy}
+            title="Compare policy profiles side-by-side without applying"
+          >
+            Compare Profiles
           </button>
           <input
             ref={policyJsonInput}
@@ -865,6 +1159,7 @@ export function PolicyForm() {
               <span className="lbl">Per-transaction cap (blank = off)</span>
               <input
                 {...validationAttributes("perTxCap")}
+                id={policyFieldInputId("perTxCap")}
                 value={effective.perTxCap}
                 inputMode="numeric"
                 onChange={(event) => set("perTxCap", event.target.value, "text")}
@@ -872,12 +1167,14 @@ export function PolicyForm() {
               />
               {fieldError("perTxCap")}
               <span className="hint">Largest single SAC transfer the account will authorize.</span>
+              {defaultNote("perTxCap")}
             </label>
 
             <label className="field">
               <span className="lbl">Rolling-window cap (blank = off)</span>
               <input
                 {...validationAttributes("windowCap")}
+                id={policyFieldInputId("windowCap")}
                 value={effective.windowCap}
                 inputMode="numeric"
                 onChange={(event) => set("windowCap", event.target.value, "text")}
@@ -888,12 +1185,14 @@ export function PolicyForm() {
                 Total spend allowed inside a genuinely rolling window — not a fixed bucket that
                 resets.
               </span>
+              {defaultNote("windowCap")}
             </label>
 
             <label className="field">
               <span className="lbl">Rolling-window length (seconds)</span>
               <input
                 {...validationAttributes("windowSecs")}
+                id={policyFieldInputId("windowSecs")}
                 value={effective.windowSecs}
                 inputMode="numeric"
                 onChange={(event) => set("windowSecs", event.target.value, "text")}
@@ -901,12 +1200,14 @@ export function PolicyForm() {
               />
               {fieldError("windowSecs")}
               <span className="hint">How far back the rolling sum looks.</span>
+              {defaultNote("windowSecs")}
             </label>
 
             <label className="field">
               <span className="lbl">Dead-man grace (seconds, blank = off)</span>
               <input
                 {...validationAttributes("dmsGraceSecs")}
+                id={policyFieldInputId("dmsGraceSecs")}
                 value={effective.dmsGraceSecs}
                 inputMode="numeric"
                 onChange={(event) => set("dmsGraceSecs", event.target.value, "text")}
@@ -917,12 +1218,14 @@ export function PolicyForm() {
                 Freeze the account automatically if the agent has not heartbeated within this many
                 seconds.
               </span>
+              {defaultNote("dmsGraceSecs")}
             </label>
 
             <span className="lbl">Active from / until (unix seconds, blank = unrestricted)</span>
             <div className="row form-inline-row" style={{ marginBottom: 12 }}>
               <input
                 {...validationAttributes("activeFrom")}
+                id={policyFieldInputId("activeFrom")}
                 value={effective.activeFrom}
                 inputMode="numeric"
                 onChange={(event) => set("activeFrom", event.target.value, "text")}
@@ -931,6 +1234,7 @@ export function PolicyForm() {
               />
               <input
                 {...validationAttributes("activeUntil")}
+                id={policyFieldInputId("activeUntil")}
                 value={effective.activeUntil}
                 inputMode="numeric"
                 onChange={(event) => set("activeUntil", event.target.value, "text")}
@@ -940,6 +1244,8 @@ export function PolicyForm() {
             </div>
             {fieldError("activeFrom")}
             {fieldError("activeUntil")}
+            {defaultNote("activeFrom")}
+            {defaultNote("activeUntil")}
           </div>
 
           <div>
@@ -947,6 +1253,7 @@ export function PolicyForm() {
               <span className="lbl">Assets — SAC token contracts (one per line)</span>
               <textarea
                 {...validationAttributes("assets")}
+                id={policyFieldInputId("assets")}
                 rows={3}
                 value={effective.assets}
                 onChange={(event) => set("assets", event.target.value, "text")}
@@ -956,14 +1263,17 @@ export function PolicyForm() {
               <span className="hint">
                 Transfers of these tokens get full recipient and amount enforcement.
               </span>
+              {defaultNote("assets")}
             </label>
+            {renderAllowlistNotes("asset", effective.assets, "Asset")}
 
             <div className="field">
               <span className="lbl">Per-asset cap overrides</span>
               <span className="hint">
-                Bulk-edit asset contract addresses and positive stroop caps. Imported rows are
-                merged by contract address.
+                Local advisory overrides in integer stroops; these rows are not included in the
+                on-chain policy. Imported rows are merged by contract address.
               </span>
+              {defaultNote("assetCaps")}
               {metadataNotice && (
                 <div className="notice" role="status">
                   <strong>Token metadata</strong>
@@ -1044,136 +1354,235 @@ export function PolicyForm() {
                       <th>Max cap (stroops)</th>
                       <th>Symbol</th>
                       <th>Metadata</th>
+                      <th>Guard balance</th>
                       <th aria-label="Actions" />
                     </tr>
                   </thead>
                   <tbody>
-                    {effective.assetCaps.map((row, index) => (
-                      <tr key={row.assetContractAddress}>
-                        <td>
-                          <input
-                            {...validationAttributes("assetCaps")}
-                            aria-label={`Asset contract ${index + 1}`}
-                            value={row.assetContractAddress}
-                            onChange={(event) => {
-                              const next = [...effective.assetCaps];
-                              next[index] = { ...row, assetContractAddress: event.target.value };
-                              updateAssetCaps(next, "text");
-                            }}
-                          />
-                          {assetCapChanges[row.assetContractAddress] && (
-                            <span className="pill ok asset-cap-badge">
-                              {assetCapChanges[row.assetContractAddress]}
-                            </span>
-                          )}
-                        </td>
-                        <td>
-                          <input
-                            {...validationAttributes("assetCaps")}
-                            aria-label={`Maximum cap ${index + 1}`}
-                            inputMode="numeric"
-                            value={row.maxCapStroops}
-                            onChange={(event) => {
-                              const next = [...effective.assetCaps];
-                              next[index] = { ...row, maxCapStroops: event.target.value };
-                              updateAssetCaps(next, "text");
-                            }}
-                          />
-                        </td>
-                        <td>
-                          <input
-                            {...validationAttributes("assetCaps")}
-                            aria-label={`Symbol ${index + 1}`}
-                            value={row.symbol}
-                            onChange={(event) => {
-                              const next = [...effective.assetCaps];
-                              next[index] = { ...row, symbol: event.target.value };
-                              updateAssetCaps(next, "text");
-                            }}
-                          />
-                        </td>
-                        <td>
-                          {(() => {
-                            const metadata = assetMetadata[row.assetContractAddress] ?? null;
-                            const display = describeAssetCapMetadata({
-                              contractId: row.assetContractAddress,
-                              symbol: row.symbol,
-                              maxCapStroops: row.maxCapStroops,
-                              metadata,
-                            });
-                            const tier =
-                              display.source === "live" && display.freshness === "current"
-                                ? "ok"
-                                : display.source === "unavailable" || display.freshness === "stale"
-                                  ? "danger"
-                                  : "warn";
-                            return (
-                              <div className="asset-meta tiny">
-                                {metadata === null ? (
-                                  <span className="muted">{display.sourceLabel}</span>
-                                ) : (
-                                  <>
-                                    <span className={`pill ${tier}`}>{display.source}</span>
-                                    <span className="breakable">
-                                      {metadata.name} ({metadata.symbol}), {metadata.decimals}{" "}
-                                      decimals
+                    {effective.assetCaps.map((row, index) => {
+                      const assetContractId = row.assetContractAddress.trim();
+                      const metadata = assetMetadata[assetContractId] ?? null;
+                      const decimalsVerified =
+                        metadata !== null &&
+                        (metadata.decimalsVerified ?? metadata.source === "live");
+                      const balanceKey = scopedBalanceKey(NETWORK.name, guard, assetContractId);
+                      const balanceState = assetBalances[balanceKey];
+                      const balanceReading =
+                        balanceState?.kind === "success" ? balanceState.reading : null;
+                      const balanceAssessment = assessAssetCapBalance(
+                        row.maxCapStroops,
+                        balanceReading,
+                      );
+                      const displayCap =
+                        decimalsVerified && metadata
+                          ? formatTokenAmount(row.maxCapStroops, metadata.decimals)
+                          : null;
+                      const displayBalance =
+                        decimalsVerified && metadata && balanceReading
+                          ? formatTokenAmount(
+                              balanceReading.balanceStroops.toString(),
+                              metadata.decimals,
+                            )
+                          : null;
+                      return (
+                        <tr key={row.assetContractAddress}>
+                          <td>
+                            <input
+                              {...validationAttributes("assetCaps")}
+                              id={index === 0 ? policyFieldInputId("assetCaps") : undefined}
+                              aria-label={`Asset contract ${index + 1}`}
+                              value={row.assetContractAddress}
+                              onChange={(event) => {
+                                const next = [...effective.assetCaps];
+                                next[index] = { ...row, assetContractAddress: event.target.value };
+                                updateAssetCaps(next, "text");
+                              }}
+                            />
+                            {assetCapChanges[row.assetContractAddress] && (
+                              <span className="pill ok asset-cap-badge">
+                                {assetCapChanges[row.assetContractAddress]}
+                              </span>
+                            )}
+                          </td>
+                          <td>
+                            <input
+                              {...validationAttributes("assetCaps")}
+                              aria-label={`Maximum cap ${index + 1} in stroops; ${
+                                decimalsVerified && metadata
+                                  ? `${metadata.decimals} decimal places`
+                                  : "token precision unknown"
+                              }`}
+                              inputMode="numeric"
+                              value={row.maxCapStroops}
+                              onChange={(event) => {
+                                const next = [...effective.assetCaps];
+                                next[index] = { ...row, maxCapStroops: event.target.value };
+                                updateAssetCaps(next, "text");
+                              }}
+                            />
+                            <div className="hint tiny">
+                              {decimalsVerified && metadata
+                                ? `1 ${metadata.symbol} = ${10n ** BigInt(metadata.decimals)} stroops${
+                                    displayCap === null
+                                      ? ""
+                                      : `; about ${displayCap} ${metadata.symbol}`
+                                  }`
+                                : "Token precision unknown; the exact stroop integer is retained."}
+                            </div>
+                          </td>
+                          <td>
+                            <input
+                              {...validationAttributes("assetCaps")}
+                              aria-label={`Symbol ${index + 1}`}
+                              value={row.symbol}
+                              onChange={(event) => {
+                                const next = [...effective.assetCaps];
+                                next[index] = { ...row, symbol: event.target.value };
+                                updateAssetCaps(next, "text");
+                              }}
+                            />
+                          </td>
+                          <td>
+                            {(() => {
+                              const display = describeAssetCapMetadata({
+                                contractId: row.assetContractAddress,
+                                symbol: row.symbol,
+                                maxCapStroops: row.maxCapStroops,
+                                metadata,
+                              });
+                              const tier =
+                                display.source === "live" && display.freshness === "current"
+                                  ? "ok"
+                                  : display.source === "unavailable" ||
+                                      display.freshness === "stale"
+                                    ? "danger"
+                                    : "warn";
+                              return (
+                                <div className="asset-meta tiny">
+                                  {metadata === null ? (
+                                    <span className="muted">{display.sourceLabel}</span>
+                                  ) : (
+                                    <>
+                                      <span className={`pill ${tier}`}>{display.source}</span>
+                                      <span className="breakable">
+                                        {metadata.name} ({metadata.symbol}),{" "}
+                                        {display.decimalsVerified
+                                          ? `${metadata.decimals} decimals`
+                                          : "precision unknown"}
+                                      </span>
+                                      <div
+                                        className="mono muted breakable"
+                                        title={display.contractId}
+                                      >
+                                        {short(display.contractId, 12, 8)}
+                                      </div>
+                                      {display.approximate && (
+                                        <div className="mono muted">≈ {display.approximate}</div>
+                                      )}
+                                      <div
+                                        className={`${tier === "danger" ? "danger" : "muted"} tiny`}
+                                      >
+                                        {display.sourceLabel}
+                                      </div>
+                                      {display.warning && (
+                                        <div className="tiny muted breakable">
+                                          {display.warning}
+                                        </div>
+                                      )}
+                                    </>
+                                  )}
+                                  <button
+                                    className="secondary tiny"
+                                    type="button"
+                                    aria-label={`Refresh token metadata for ${row.symbol || row.assetContractAddress}`}
+                                    disabled={
+                                      busy ||
+                                      !isContractAddress(assetContractId) ||
+                                      metadataRefreshing[assetContractId] === true
+                                    }
+                                    onClick={() => void refreshAssetMetadata(assetContractId)}
+                                  >
+                                    {metadataRefreshing[assetContractId] ? "Reading…" : "Refresh"}
+                                  </button>
+                                </div>
+                              );
+                            })()}
+                          </td>
+                          <td>
+                            {balanceReading ? (
+                              <>
+                                <div className="mono tiny">
+                                  {displayBalance === null
+                                    ? `${balanceReading.balanceStroops} stroops`
+                                    : `${displayBalance} ${metadata?.symbol} (${balanceReading.balanceStroops} stroops)`}
+                                </div>
+                                <div className="tiny muted">
+                                  Last read {new Date(balanceReading.fetchedAt).toLocaleString()}
+                                  {isAssetBalanceFresh(balanceReading) ? " (fresh)" : " (stale)"}
+                                </div>
+                                {balanceAssessment === "exceeds" && (
+                                  <div className="notice" role="status">
+                                    <strong>Advisory only</strong>
+                                    <span className="tiny">
+                                      Cap for{" "}
+                                      {row.symbol || metadata?.symbol || short(assetContractId)} (
+                                      {short(assetContractId)}) exceeds this guard&apos;s fresh live
+                                      balance as of{" "}
+                                      {new Date(balanceReading.fetchedAt).toLocaleString()}. This
+                                      local override does not alter or claim contract enforcement.
                                     </span>
-                                    <div
-                                      className="mono muted breakable"
-                                      title={display.contractId}
-                                    >
-                                      {short(display.contractId, 12, 8)}
-                                    </div>
-                                    {display.approximate && (
-                                      <div className="mono muted">≈ {display.approximate}</div>
-                                    )}
-                                    <div
-                                      className={`${tier === "danger" ? "danger" : "muted"} tiny`}
-                                    >
-                                      {display.sourceLabel}
-                                    </div>
-                                    {display.warning && (
-                                      <div className="tiny muted breakable">{display.warning}</div>
-                                    )}
-                                  </>
+                                  </div>
                                 )}
-                                <button
-                                  className="secondary tiny"
-                                  type="button"
-                                  aria-label={`Refresh token metadata for ${row.symbol || row.assetContractAddress}`}
-                                  disabled={
-                                    busy ||
-                                    !isContractAddress(row.assetContractAddress) ||
-                                    metadataRefreshing[row.assetContractAddress] === true
-                                  }
-                                  onClick={() =>
-                                    void refreshAssetMetadata(row.assetContractAddress)
-                                  }
-                                >
-                                  {metadataRefreshing[row.assetContractAddress]
-                                    ? "Reading…"
-                                    : "Refresh"}
-                                </button>
+                                {balanceAssessment === "unavailable" && (
+                                  <div className="tiny muted">
+                                    Balance is stale or the cap is not a valid integer; refresh
+                                    before comparing.
+                                  </div>
+                                )}
+                              </>
+                            ) : balanceState?.kind === "error" ? (
+                              <div className="danger tiny" role="alert">
+                                Live balance read failed: {balanceState.error}
                               </div>
-                            );
-                          })()}
-                        </td>
-                        <td>
-                          <button
-                            className="secondary"
-                            type="button"
-                            aria-label={`Remove ${row.symbol || "asset override"}`}
-                            onClick={() =>
-                              updateAssetCaps(
-                                effective.assetCaps.filter((_, itemIndex) => itemIndex !== index),
-                              )
-                            }
-                          >
-                            Remove
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
+                            ) : !guard ? (
+                              <span className="muted tiny">
+                                Select a guard to read its balance.
+                              </span>
+                            ) : (
+                              <span className="muted tiny">Reading live balance…</span>
+                            )}
+                            <button
+                              className="secondary tiny"
+                              type="button"
+                              aria-label={`Refresh live balance for ${row.symbol || row.assetContractAddress}`}
+                              disabled={
+                                busy ||
+                                !guard ||
+                                !isContractAddress(assetContractId) ||
+                                balanceRefreshing[balanceKey] === true
+                              }
+                              onClick={() => void refreshAssetBalance(assetContractId)}
+                            >
+                              {balanceRefreshing[balanceKey] ? "Reading…" : "Refresh balance"}
+                            </button>
+                          </td>
+                          <td>
+                            <button
+                              className="secondary"
+                              type="button"
+                              aria-label={`Remove ${row.symbol || "asset override"}`}
+                              onClick={() =>
+                                updateAssetCaps(
+                                  effective.assetCaps.filter((_, itemIndex) => itemIndex !== index),
+                                )
+                              }
+                            >
+                              Remove
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               )}
@@ -1184,13 +1593,16 @@ export function PolicyForm() {
               <span className="lbl">Recipients (one per line)</span>
               <textarea
                 {...validationAttributes("recipients")}
+                id={policyFieldInputId("recipients")}
                 rows={3}
                 value={effective.recipients}
                 onChange={(event) => set("recipients", event.target.value, "text")}
                 placeholder="GAOBCRXTCO4ZCBNHALJUMJJ5JDXNOUZ7U6VZJX4UBTXAHQEO66IPU6PH"
               />
               {fieldError("recipients")}
+              {defaultNote("recipients")}
             </label>
+            {renderAllowlistNotes("recipient", effective.recipients, "Recipient")}
 
             <div className="checkline">
               <input
@@ -1205,12 +1617,14 @@ export function PolicyForm() {
                   With this off, a transfer to an address that is not listed is refused.
                 </span>
               </label>
+              {defaultNote("allowAnyRecipient")}
             </div>
 
             <label className="field">
               <span className="lbl">Protocols — allowlisted contracts (one per line)</span>
               <textarea
                 {...validationAttributes("protocols")}
+                id={policyFieldInputId("protocols")}
                 rows={3}
                 value={effective.protocols}
                 onChange={(event) => set("protocols", event.target.value, "text")}
@@ -1221,7 +1635,9 @@ export function PolicyForm() {
                 Calls to contracts outside this list are refused. Window and pause state still apply
                 to these calls; per-call amount and recipient limits do not.
               </span>
+              {defaultNote("protocols")}
             </label>
+            {renderAllowlistNotes("protocol", effective.protocols, "Protocol")}
 
             {/* The picker reads each contract's spec from chain, so a typo'd
               symbol is caught before the policy is installed rather than as a
@@ -1242,26 +1658,36 @@ export function PolicyForm() {
                   Installs the policy but refuses every call until resumed.
                 </span>
               </label>
+              {defaultNote("paused")}
             </div>
           </div>
         </div>
       </fieldset>
 
-      <h3>Review</h3>
-      <p className="tiny mono">{describeDraft(effective)}</p>
-
       {issues.length > 0 && (
-        <div className="error">
-          <span className="t">This policy is not valid yet</span>
+        <div className="error" role="alert" data-testid="policy-validation-summary">
+          <span className="t">This policy is not valid yet — fix these fields before review</span>
           <ul style={{ margin: "4px 0 0 16px", padding: 0 }}>
             {issues.map((issue) => (
               <li key={`${issue.field}-${issue.message}`} className="tiny">
-                {issue.message}
+                <a
+                  href={`#${policyFieldInputId(issue.field)}`}
+                  onClick={(event) => {
+                    event.preventDefault();
+                    focusIssue(issue.field);
+                  }}
+                >
+                  {POLICY_FIELD_LABELS[issue.field]}
+                </a>
+                : {issue.message}
               </li>
             ))}
           </ul>
         </div>
       )}
+
+      <h3>Review</h3>
+      <p className="tiny mono">{describeDraft(effective)}</p>
 
       {/* The contract's own verdict on the draft when it names a failing §8
         rule (issue #259). Local validation only knows what the form can
@@ -1280,11 +1706,35 @@ export function PolicyForm() {
         </div>
       )}
 
+      {screen.flagged && (
+        <div className="error" role="status">
+          <span className="t">
+            {screen.findings.length === 1
+              ? "1 address in this policy is on the warning registry"
+              : `${screen.findings.length} addresses in this policy are on the warning registry`}
+          </span>
+          <ul style={{ margin: "4px 0 0 16px", padding: 0 }}>
+            {screen.findings.map((finding) => (
+              <li key={`${finding.field}-${finding.address}-${finding.entered}`} className="tiny">
+                <span className="mono">{finding.address}</span> in {finding.field} —{" "}
+                {finding.entry.reason}
+              </li>
+            ))}
+          </ul>
+          <span className="tiny">
+            {awaitingOverride
+              ? "Signing will require an explicit override in a warning dialog."
+              : `Override recorded for this address list. Editing the addresses above will ask again. Registry ${screen.version}.`}
+          </span>
+        </div>
+      )}
+
       <div className="form-actions row" style={{ marginTop: 14 }}>
         <button
+          ref={submitRef}
           disabled={installControl.disabled}
           title={installControl.title}
-          onClick={() => void submit()}
+          onClick={() => requestSubmit(false)}
         >
           {busy ? "Working…" : "Sign and install policy"}
         </button>
@@ -1292,7 +1742,7 @@ export function PolicyForm() {
           className="secondary"
           disabled={exportControl.disabled}
           title={exportControl.title}
-          onClick={() => void submit(true)}
+          onClick={() => requestSubmit(true)}
         >
           Export XDR
         </button>
@@ -1324,6 +1774,15 @@ export function PolicyForm() {
           title="Discard edits and load the policy currently installed on chain"
         >
           Load installed
+        </button>
+        <button
+          className="secondary"
+          type="button"
+          onClick={() => setShowPrintReview(true)}
+          disabled={busy || draftForOtherGuard}
+          title="Open read-only printable review of proposed policy draft"
+        >
+          Review & Print
         </button>
       </div>
 
@@ -1404,6 +1863,15 @@ export function PolicyForm() {
         <ErrorBlock title="The policy write did not complete" detail={error} context="write" />
       )}
 
+      {pendingAction && (
+        <MaliciousAddressModal
+          screen={screen}
+          onCancel={cancelOverride}
+          onProceed={proceedDespiteFlaggedAddresses}
+          returnFocusTo={submitRef}
+        />
+      )}
+
       {outcome?.kind === "invoked" && (
         <OutcomeBlock result={outcome.result} verb="set_policy" onClose={() => setOutcome(null)} />
       )}
@@ -1426,9 +1894,34 @@ export function PolicyForm() {
       {approval && approval.diff && pendingApproval && (
         <PolicyDiffModal
           diff={approval.diff}
+          authorization={approval.authorization}
           expectedAccount={wallet?.address}
+          signerAccount={wallet?.address}
+          network={NETWORK.name}
           onConfirm={() => void runInstall(false, pendingApproval)}
           onCancel={() => setPendingApproval(null)}
+        />
+      )}
+
+      {showProfileComparison && (
+        <PolicyComparisonModal
+          currentDraftConfig={validation.ok ? validation.config : null}
+          installedConfig={
+            snapshot?.policy.ok && snapshot.policy.value !== null ? snapshot.policy.value : null
+          }
+          activeGuard={guard}
+          activeNetwork={NETWORK.name}
+          onClose={() => setShowProfileComparison(false)}
+        />
+      )}
+
+      {showPrintReview && (
+        <PolicyReviewPrintView
+          draft={effective}
+          guard={guard}
+          network={NETWORK.name}
+          validationOverride={validation}
+          onClose={() => setShowPrintReview(false)}
         />
       )}
     </div>
@@ -1442,6 +1935,21 @@ export function PolicyForm() {
  */
 function isContractAddress(value: string): boolean {
   return /^C[A-Z2-7]{55}$/.test(value.trim());
+}
+
+function PolicyDefaultNote({ note }: { note: PolicyDefaultNote }) {
+  return (
+    <span className="hint" data-testid={`policy-default-note-${note.field}`}>
+      Default: {note.meaning}{" "}
+      <a href={note.sourceUrl} target="_blank" rel="noreferrer">
+        {note.sourceLabel}
+      </a>
+    </span>
+  );
+}
+
+function scopedBalanceKey(network: string, guard: string, contractId: string): string {
+  return `${network}\u0000${guard}\u0000${contractId}`;
 }
 
 /**
@@ -1550,6 +2058,19 @@ export function OutcomeBlock({
             context: "write",
           })}
         />
+      </div>
+    );
+  }
+  if (result.kind === "ambiguous") {
+    return (
+      <div className="error">
+        <span className="t">
+          Broadcast with no answer — the policy may or may not have changed: {starLink(result.hash)}
+        </span>
+        <span className="mono tiny">
+          {result.detail} — re-read the contract, or look this hash up on the explorer, before
+          sending anything again.
+        </span>
       </div>
     );
   }

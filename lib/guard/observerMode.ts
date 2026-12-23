@@ -131,6 +131,36 @@ export function signingAllowed(wallet: ObserverWalletState | null | undefined): 
   return { allowed: true, reason: null };
 }
 
+/** Raised when observer mode is asked to provide a signing identity. */
+export class ObserverWriteBlockedError extends Error {
+  readonly code = "OBSERVER_WRITE_BLOCKED";
+  constructor(action?: string) {
+    super(
+      `This console is in observer mode: no admin wallet is connected, so ${
+        action ? `${action} cannot be signed` : "nothing can be signed"
+      }. ${WRITE_DISABLED_HINT}.`,
+    );
+    this.name = "ObserverWriteBlockedError";
+  }
+}
+
+/**
+ * Hard enforcement for the write boundary: return the signing address only
+ * when a wallet is connected, otherwise throw.
+ *
+ * Disabled controls are the visible half of observer mode; this is the half a
+ * code path cannot skip. Every write obtains its signer through here, so an
+ * observer session cannot reach a signing prompt even if a control is invoked
+ * programmatically or a future panel forgets to read `writeControlState`.
+ */
+export function assertWriteAllowed(
+  wallet: ObserverWalletState | null | undefined,
+  action?: string,
+): string {
+  if (isObserverSession(wallet)) throw new ObserverWriteBlockedError(action);
+  return wallet?.address as string;
+}
+
 /** What an observer can still do, for the panel's own explanation. */
 export const OBSERVER_CAPABILITIES: readonly string[] = [
   "Read guard status, policy, window state and WASM identity from the chain",

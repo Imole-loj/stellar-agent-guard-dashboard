@@ -49,6 +49,11 @@ export interface LedgerAnchor {
  * Rounds *down* (floors, then subtracts a small safety margin of one ledger)
  * so a range query starts slightly early rather than slightly late: extra
  * pages are filtered by their own timestamps, a missed event is gone.
+ *
+ * @param anchor - The known ledger and its close time.
+ * @param unixSecs - Target wall-clock time in Unix seconds.
+ * @param averageCloseSecs - Average seconds between ledger closes.
+ * @returns The estimated ledger sequence, one ledger early for safety.
  */
 export function estimateLedgerAtTime(
   anchor: LedgerAnchor,
@@ -68,6 +73,11 @@ export function estimateLedgerAtTime(
  * The inverse of `estimateLedgerAtTime`, without the safety margin: this is
  * for display ("events from approximately…"), where being roughly right is
  * the point.
+ *
+ * @param anchor - The known ledger and its close time.
+ * @param ledger - The ledger sequence to estimate a time for.
+ * @param averageCloseSecs - Average seconds between ledger closes.
+ * @returns The estimated close time in Unix seconds.
  */
 export function estimateTimeAtLedger(
   anchor: LedgerAnchor,
@@ -95,25 +105,30 @@ export const RANGE_PRESETS: readonly { id: RangePreset; label: string }[] = [
   { id: "custom", label: "Custom Range" },
 ];
 
+/** How far back each lower-bound-only preset reaches, in seconds. */
+const PRESET_LOOKBACK_SECS: Readonly<Record<Exclude<RangePreset, "custom">, number>> = {
+  "1h": 3_600,
+  "24h": 86_400,
+  "7d": 7 * 86_400,
+};
+
 /**
  * Resolve a preset against `nowSecs`.
  *
  * Presets are lower-bound-only ranges — "the last hour" means "from an hour
  * ago to now", and `now` is expressed as a null upper bound so the query
  * naturally includes the newest ledger.
+ *
+ * @param preset - The preset chosen by the operator.
+ * @param nowSecs - The current time in Unix seconds.
+ * @returns The time range the preset represents.
  */
 export function resolvePreset(preset: RangePreset, nowSecs: number): TimeRange {
-  switch (preset) {
-    case "1h":
-      return { fromUnixSecs: nowSecs - 3_600, toUnixSecs: null };
-    case "24h":
-      return { fromUnixSecs: nowSecs - 86_400, toUnixSecs: null };
-    case "7d":
-      return { fromUnixSecs: nowSecs - 7 * 86_400, toUnixSecs: null };
-    case "custom":
-      // A custom range is filled in by the picker before it is usable.
-      return { fromUnixSecs: null, toUnixSecs: null };
+  if (preset === "custom") {
+    // A custom range is filled in by the picker before it is usable.
+    return { fromUnixSecs: null, toUnixSecs: null };
   }
+  return { fromUnixSecs: nowSecs - PRESET_LOOKBACK_SECS[preset], toUnixSecs: null };
 }
 
 /**
@@ -123,6 +138,9 @@ export function resolvePreset(preset: RangePreset, nowSecs: number): TimeRange {
  * operator's local timezone — the same convention every browser datepicker
  * and the rest of this console uses. Returns null for an empty or invalid
  * value, which the caller renders as a validation message.
+ *
+ * @param value - The raw `datetime-local` input string.
+ * @returns Unix seconds, or null when the value is empty or invalid.
  */
 export function datetimeLocalToUnixSecs(value: string): number | null {
   if (value.trim() === "") return null;
@@ -131,13 +149,31 @@ export function datetimeLocalToUnixSecs(value: string): number | null {
   return Math.floor(parsed / 1000);
 }
 
-/** Inverse of `datetimeLocalToUnixSecs`, for pre-filling the picker. */
+/** Zero-pad a date or time part to two digits. */
+function padTwo(n: number): string {
+  return String(n).padStart(2, "0");
+}
+
+/**
+ * Inverse of `datetimeLocalToUnixSecs`, for pre-filling the picker.
+ *
+ * @param unixSecs - Unix seconds to format.
+ * @returns A `datetime-local` value in local time, without seconds.
+ */
 export function unixSecsToDatetimeLocal(unixSecs: number): string {
   const date = new Date(unixSecs * 1000);
-  const pad = (n: number): string => String(n).padStart(2, "0");
   return (
-    `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}` +
-    `T${pad(date.getHours())}:${pad(date.getMinutes())}`
+    `${date.getFullYear()}-${padTwo(date.getMonth() + 1)}-${padTwo(date.getDate())}` +
+    `T${padTwo(date.getHours())}:${padTwo(date.getMinutes())}`
+  );
+}
+
+/** True when both bounds are present and the start sits after the end. */
+function isInvertedRange(range: TimeRange): boolean {
+  return (
+    range.fromUnixSecs !== null &&
+    range.toUnixSecs !== null &&
+    range.fromUnixSecs > range.toUnixSecs
   );
 }
 
@@ -146,19 +182,28 @@ export function unixSecsToDatetimeLocal(unixSecs: number): string {
  *
  * A range is usable when both bounds parse and the lower bound does not sit
  * above the upper. The returned message is shown verbatim in the panel.
+ *
+ * @param range - The custom range to validate.
+ * @returns A message when invalid, or null when the range is usable.
  */
 export function validateRange(range: TimeRange): string | null {
   if (range.fromUnixSecs === null && range.toUnixSecs === null) {
     return "Pick a start and end date, or use a preset.";
   }
-  if (
-    range.fromUnixSecs !== null &&
-    range.toUnixSecs !== null &&
-    range.fromUnixSecs > range.toUnixSecs
-  ) {
+  if (isInvertedRange(range)) {
     return "The start date must not be after the end date.";
   }
   return null;
+}
+
+/** Estimate the upper ledger for a range, or null when there is no upper bound. */
+function resolveEndLedger(
+  anchor: LedgerAnchor,
+  toUnixSecs: number | null,
+  averageCloseSecs: number,
+): number | null {
+  if (toUnixSecs === null) return null;
+  return estimateLedgerAtTime(anchor, toUnixSecs, averageCloseSecs);
 }
 
 /**
@@ -167,6 +212,11 @@ export function validateRange(range: TimeRange): string | null {
  * Returns null when the range cannot be resolved (custom range not filled in,
  * or an invalid one): the caller renders the validation message instead of
  * issuing a query it cannot express.
+ *
+ * @param anchor - The known ledger and its close time.
+ * @param range - The time range to convert.
+ * @param averageCloseSecs - Average seconds between ledger closes.
+ * @returns The start and optional end ledger, or null when the range is unusable.
  */
 export function ledgerWindowForRange(
   anchor: LedgerAnchor,
@@ -182,11 +232,10 @@ export function ledgerWindowForRange(
     1,
     estimateLedgerAtTime(anchor, range.fromUnixSecs, averageCloseSecs),
   );
-  const endLedger =
-    range.toUnixSecs === null
-      ? null
-      : estimateLedgerAtTime(anchor, range.toUnixSecs, averageCloseSecs);
-  return { startLedger, endLedger };
+  return {
+    startLedger,
+    endLedger: resolveEndLedger(anchor, range.toUnixSecs, averageCloseSecs),
+  };
 }
 
 /**
@@ -229,6 +278,31 @@ export interface LedgerClockReading {
   readAtSecs: number;
 }
 
+/** Build the browser-clock fallback reference (never authoritative). */
+function browserReference(browserNowSecs: number): ReferenceTime {
+  return {
+    unixSecs: browserNowSecs,
+    source: "browser",
+    ageSecs: null,
+    authoritative: false,
+  };
+}
+
+/** Build the ledger-derived reference and mark it authoritative only when fresh. */
+function ledgerReference(
+  reading: LedgerClockReading,
+  browserNowSecs: number,
+  maxAgeSecs: number,
+): ReferenceTime {
+  const ageSecs = Math.max(0, browserNowSecs - reading.readAtSecs);
+  return {
+    unixSecs: reading.ledgerNowSecs,
+    source: "ledger",
+    ageSecs,
+    authoritative: ageSecs <= maxAgeSecs,
+  };
+}
+
 /**
  * Resolve the reference time for chain-derived countdowns.
  *
@@ -240,25 +314,68 @@ export interface LedgerClockReading {
  * caller marks the countdown an estimate instead of asserting an exact
  * expiry. Only with no chain reading at all does the reference fall back to
  * the browser clock, and then it is never authoritative.
+ *
+ * @param reading - The last ledger clock reading, or null when none exists.
+ * @param browserNowSecs - The current browser time in Unix seconds.
+ * @param maxAgeSecs - Maximum allowed age for an authoritative reading.
+ * @returns The reference time for countdowns.
  */
 export function resolveReferenceTime(
   reading: LedgerClockReading | null,
   browserNowSecs: number,
   maxAgeSecs: number = LEDGER_CLOCK_MAX_AGE_SECS,
 ): ReferenceTime {
-  if (reading === null) {
-    return {
-      unixSecs: browserNowSecs,
-      source: "browser",
-      ageSecs: null,
-      authoritative: false,
-    };
+  if (reading === null) return browserReference(browserNowSecs);
+  return ledgerReference(reading, browserNowSecs, maxAgeSecs);
+}
+
+/**
+ * The label of a preset, for announcements.
+ *
+ * @param preset - The preset to label.
+ * @returns The human-readable label, or the preset id when unknown.
+ */
+export function presetLabel(preset: RangePreset): string {
+  return RANGE_PRESETS.find((entry) => entry.id === preset)?.label ?? preset;
+}
+
+/**
+ * A range that reaches into the future cannot be queried: the chain has no
+ * events there, and a silently empty result would read as "nothing happened".
+ * Returns the message to show, or null. The picker also sets `max` on its
+ * inputs so the same dates are exposed as unavailable before submit.
+ *
+ * @param range - The range to check.
+ * @param nowSecs - The current time in Unix seconds.
+ * @returns A message when a bound is in the future, or null otherwise.
+ */
+export function futureBoundError(range: TimeRange, nowSecs: number): string | null {
+  if (range.fromUnixSecs !== null && range.fromUnixSecs > nowSecs) {
+    return "The start date is in the future, and the chain has no events there.";
   }
-  const ageSecs = Math.max(0, browserNowSecs - reading.readAtSecs);
-  return {
-    unixSecs: reading.ledgerNowSecs,
-    source: "ledger",
-    ageSecs,
-    authoritative: ageSecs <= maxAgeSecs,
-  };
+  if (range.toUnixSecs !== null && range.toUnixSecs > nowSecs) {
+    return "The end date is in the future, and the chain has no events there.";
+  }
+  return null;
+}
+
+/** Format a bound for display, or null when the bound is absent. */
+function describeBound(unixSecs: number | null): string | null {
+  if (unixSecs === null) return null;
+  return unixSecsToDatetimeLocal(unixSecs).replace("T", " ");
+}
+
+/**
+ * A spoken description of an applied custom range: "from X to Y" with either end optional.
+ *
+ * @param range - The range to describe.
+ * @returns A readable phrase for the range.
+ */
+export function describeAppliedRange(range: TimeRange): string {
+  const from = describeBound(range.fromUnixSecs);
+  const to = describeBound(range.toUnixSecs);
+  if (from && to) return `from ${from} to ${to}`;
+  if (from) return `from ${from} until now`;
+  if (to) return `up to ${to}`;
+  return "with no bounds";
 }

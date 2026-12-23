@@ -28,7 +28,7 @@ import {
 import { NETWORK } from "../lib/guard/network.ts";
 import { useAnnounce } from "../lib/guard/useAnnounce.ts";
 import { useGuard } from "./GuardProvider.tsx";
-import { starLink, TxHashCell } from "./bits.tsx";
+import { EmptyState, starLink, TxHashCell } from "./bits.tsx";
 
 const PAGE_SIZE = 10;
 
@@ -240,14 +240,17 @@ export function TxHistoryTable() {
       </div>
 
       {entries.length === 0 ? (
-        <p className="tiny muted" style={{ marginTop: 14 }}>
-          No transactions have been submitted from this console yet. History appears here after the
-          first signed write lands on chain.
-        </p>
+        <EmptyState
+          testId="tx-history-empty"
+          title="No transactions have been submitted from this console yet."
+          hint="History appears here after the first signed write lands on chain."
+        />
       ) : filtered.length === 0 ? (
-        <p className="tiny muted" style={{ marginTop: 14 }}>
-          No transactions match the current search and date range.
-        </p>
+        <EmptyState
+          testId="tx-history-filter-empty"
+          title="No transactions match the current search and date range."
+          hint="Widen the search or clear the date range to see the recorded submissions."
+        />
       ) : (
         <>
           <div className="scrolly table-stack" style={{ marginTop: 14 }}>

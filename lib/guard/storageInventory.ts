@@ -4,6 +4,7 @@ import { BYTECODE_CACHE_STORAGE_KEY } from "./bytecodeCache.ts";
 import { DENSITY_STORAGE_KEY } from "./densityStore.ts";
 import { SCOPED_STORAGE_BASES, SCOPED_STORAGE_PREFIX } from "./guardScoped.ts";
 import { INSTANCE_STORAGE_PREFIX, LEGACY_INSTANCE_STORAGE_KEY } from "./instance.ts";
+import { NETWORK_ACTIVE_SELECTION_KEY, NETWORK_SETTINGS_PREFIX } from "./networkSettings.ts";
 import { LAYOUT_STORAGE_KEY, NAMED_LAYOUTS_STORAGE_KEY } from "./layoutStore.ts";
 import { SETUP_STORAGE_KEY } from "./setupChecklist.ts";
 import { TAB_SYNC_STORAGE_KEY } from "./tabSync.ts";
@@ -29,6 +30,20 @@ export interface StorageInventoryEntry {
 }
 
 export const STORAGE_INVENTORY: readonly StorageInventoryEntry[] = [
+  {
+    key: `${NETWORK_SETTINGS_PREFIX}.endpoint.{network}`,
+    area: "localStorage",
+    purpose: "Saved custom RPC endpoint per network (validated URL and network passphrase)",
+    category: "user-entered",
+    containsPublicMetadata: true,
+  },
+  {
+    key: NETWORK_ACTIVE_SELECTION_KEY,
+    area: "localStorage",
+    purpose: "Selected RPC network preset or custom endpoint scope",
+    category: "presentation-only",
+    containsPublicMetadata: false,
+  },
   {
     key: `${INSTANCE_STORAGE_PREFIX}.{network}`,
     area: "localStorage",

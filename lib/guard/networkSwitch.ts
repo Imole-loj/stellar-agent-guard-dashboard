@@ -45,12 +45,24 @@ export interface NetworkMismatch {
   targetPassphrase: string;
 }
 
+const NETWORK_DISPLAY_LABELS: Readonly<Record<string, string>> = {
+  public: "Mainnet",
+  testnet: "Testnet",
+  futurenet: "Futurenet",
+  standalone: "Standalone",
+};
+
 /**
- * The mismatch, or null when the wallet can sign for this dashboard.
+ * Detect whether the connected wallet's network disagrees with the dashboard target.
  *
  * An empty or unknown wallet passphrase counts as a mismatch: the alternative
  * is treating "we could not tell" as "we agree", which is precisely the
  * assumption that produces a signature over the wrong network id.
+ *
+ * @param walletPassphrase - Network passphrase reported by the wallet, if any.
+ * @param targetPassphrase - Expected dashboard network passphrase (defaults to `NETWORK.passphrase`).
+ * @param options - Optional explicit network names for display metadata.
+ * @returns Mismatch descriptor when networks differ, or `null` when they match.
  */
 export function detectNetworkMismatch(
   walletPassphrase: string | null | undefined,
@@ -68,7 +80,12 @@ export function detectNetworkMismatch(
   };
 }
 
-/** Resolve a passphrase (or a bare name) into the word an operator recognises. */
+/**
+ * Resolve a passphrase or bare network name into an operator-facing label.
+ *
+ * @param value - Network passphrase and optional name hint.
+ * @returns Human-readable network label (e.g. `"Testnet"`, `"Mainnet"`, or `"an unknown network"`).
+ */
 export function networkDisplayName(value: {
   passphrase: string | null | undefined;
   name?: string | null;
@@ -77,21 +94,10 @@ export function networkDisplayName(value: {
     passphrase: value.passphrase ?? null,
     name: value.name ?? null,
   });
-  switch (normalized.name) {
-    case "public":
-      return "Mainnet";
-    case "testnet":
-      return "Testnet";
-    case "futurenet":
-      return "Futurenet";
-    case "standalone":
-      return "Standalone";
-    case "unknown":
-    case "":
-      return "an unknown network";
-    default:
-      return capitalize(normalized.name);
+  if (normalized.name === "unknown" || normalized.name === "") {
+    return "an unknown network";
   }
+  return NETWORK_DISPLAY_LABELS[normalized.name] ?? capitalize(normalized.name);
 }
 
 function capitalize(value: string): string {
@@ -99,61 +105,69 @@ function capitalize(value: string): string {
 }
 
 /**
- * The warning bar's headline, in the words the issue specifies.
+ * Build the warning bar's headline describing the observed wallet/dashboard mismatch.
  *
  * Built from the observed network rather than a fixed "Mainnet" string: the
  * mismatch also happens in the other direction, and an operator who is on
  * Futurenet does not want to be told they are on Mainnet.
+ *
+ * @param mismatch - Detected network mismatch metadata.
+ * @returns Single-sentence headline for the mismatch banner.
  */
 export function describeMismatch(mismatch: NetworkMismatch): string {
-  return `Wallet on ${networkDisplayName({
-    passphrase: mismatch.walletPassphrase,
-    name: mismatch.walletNetwork,
-  })}, dashboard on ${networkDisplayName({
-    passphrase: mismatch.targetPassphrase,
-    name: mismatch.targetNetwork,
-  })}.`;
+  return `Wallet on ${describeWalletNetwork(mismatch)}, dashboard on ${describeDashboardNetwork(mismatch)}.`;
 }
 
+/**
+ * Explain why signing is blocked while the wallet and dashboard networks disagree.
+ *
+ * @param mismatch - Detected network mismatch metadata.
+ * @returns Operator-facing explanation of the signing refusal and remediation options.
+ */
 export function mismatchExplanation(mismatch: NetworkMismatch): string {
   return (
-    `A signature produced for ${describeTarget(mismatch)} cannot authorize a call on ` +
-    `${describeDashboard(mismatch)}, so nothing has been sent and no write can be signed ` +
+    `A signature produced for ${describeWalletNetwork(mismatch)} cannot authorize a call on ` +
+    `${describeDashboardNetwork(mismatch)}, so nothing has been sent and no write can be signed ` +
     `until the wallet agrees. Switch the wallet's network, or change this console's target.`
   );
 }
 
-function describeTarget(mismatch: NetworkMismatch): string {
+function describeWalletNetwork(mismatch: NetworkMismatch): string {
   return networkDisplayName({
     passphrase: mismatch.walletPassphrase,
     name: mismatch.walletNetwork,
   });
 }
 
-function describeDashboard(mismatch: NetworkMismatch): string {
+function describeDashboardNetwork(mismatch: NetworkMismatch): string {
   return networkDisplayName({
     passphrase: mismatch.targetPassphrase,
     name: mismatch.targetNetwork,
   });
 }
 
-/** The button label, phrased so it is obvious the wallet is the thing that changes. */
+/**
+ * Build the action button label for switching the wallet network.
+ *
+ * @param mismatch - Detected network mismatch metadata.
+ * @returns Action label naming the target dashboard network.
+ */
 export function switchButtonLabel(mismatch: NetworkMismatch): string {
-  return `Switch wallet to ${describeDashboard(mismatch)}`;
+  return `Switch wallet to ${describeDashboardNetwork(mismatch)}`;
 }
 
 /**
- * What to do when the API cannot help.
+ * Return step-by-step manual network-switch instructions when the wallet API cannot switch automatically.
  *
- * The manual path is not a consolation message — it is the only correct answer
- * for Albedo and xBull, whose network selection lives in their own UI, and for
- * a Freighter build old enough not to expose the request API.
+ * @param mismatch - Detected network mismatch metadata.
+ * @returns Ordered list of operator instructions.
  */
 export function manualSwitchInstructions(mismatch: NetworkMismatch): string[] {
+  const target = describeDashboardNetwork(mismatch);
   return [
-    `Open your wallet and switch it to ${describeDashboard(mismatch)}.`,
-    `In Freighter: click the network chip at the top of the popup and choose ${describeDashboard(mismatch)}.`,
-    `Reconnect once the wallet shows ${describeDashboard(mismatch)} — the console re-checks it on connect.`,
+    `Open your wallet and switch it to ${target}.`,
+    `In Freighter: click the network chip at the top of the popup and choose ${target}.`,
+    `Reconnect once the wallet shows ${target} — the console re-checks it on connect.`,
   ];
 }
 
@@ -183,6 +197,54 @@ export type NetworkSwitchReply =
   | null
   | void;
 
+function resolveFreighterNetworkName(targetNetwork: string): string {
+  const normalized = targetNetwork.toLowerCase();
+  return FREIGHTER_NETWORK_NAMES[normalized] ?? normalized;
+}
+
+async function performNetworkAccessRequest(
+  requestNetworkAccess: NonNullable<FreighterNetworkApi["requestNetworkAccess"]>,
+  requestedNetwork: string,
+): Promise<NetworkSwitchOutcome | null> {
+  let reply: NetworkSwitchReply;
+  try {
+    reply = await requestNetworkAccess({ network: requestedNetwork });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return { kind: classifySwitchFailure(message), message };
+  }
+
+  const denied = readReplyError(reply);
+  return denied ? { kind: classifySwitchFailure(denied), message: denied } : null;
+}
+
+async function confirmSwitchedNetwork(
+  api: FreighterNetworkApi,
+  targetNetwork: string,
+  targetPassphrase: string,
+): Promise<NetworkSwitchOutcome> {
+  try {
+    const details = await api.getNetworkDetails();
+    const passphrase = (details.networkPassphrase ?? "").trim();
+    if (passphrase === targetPassphrase) {
+      return { kind: "switched", network: details.network ?? targetNetwork, passphrase };
+    }
+    // No error, and still the wrong network: the operator dismissed the prompt.
+    return {
+      kind: "declined",
+      message: `Freighter is still on ${networkDisplayName({
+        passphrase,
+        ...(details.network !== undefined ? { name: details.network } : {}),
+      })}. The switch request was not approved.`,
+    };
+  } catch (error) {
+    return {
+      kind: "failed",
+      message: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
 /**
  * Ask Freighter to move to the target network.
  *
@@ -190,6 +252,12 @@ export type NetworkSwitchReply =
  * `isChanged` field and some builds return neither, so the confirmation is the
  * network the wallet reports *after* the request — the only reading that
  * matches what the operator actually sees in the popup.
+ *
+ * @param options - Wallet API handle and target network parameters.
+ * @param options.api - Injected Freighter network API instance, or `null` if unavailable.
+ * @param options.targetPassphrase - Expected passphrase after switching (defaults to `NETWORK.passphrase`).
+ * @param options.targetNetwork - Target network name (defaults to `NETWORK.name`).
+ * @returns Structured outcome indicating whether the switch succeeded, was declined, unsupported, or failed.
  */
 export async function requestFreighterNetworkSwitch(options: {
   api: FreighterNetworkApi | null;
@@ -213,39 +281,13 @@ export async function requestFreighterNetworkSwitch(options: {
     };
   }
 
-  const requested =
-    FREIGHTER_NETWORK_NAMES[targetNetwork.toLowerCase()] ?? targetNetwork.toLowerCase();
-  let reply: NetworkSwitchReply;
-  try {
-    reply = await api.requestNetworkAccess({ network: requested });
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    return { kind: classifySwitchFailure(message), message };
-  }
+  const failureOutcome = await performNetworkAccessRequest(
+    api.requestNetworkAccess,
+    resolveFreighterNetworkName(targetNetwork),
+  );
+  if (failureOutcome) return failureOutcome;
 
-  const denied = readReplyError(reply);
-  if (denied) return { kind: classifySwitchFailure(denied), message: denied };
-
-  try {
-    const details = await api.getNetworkDetails();
-    const passphrase = (details.networkPassphrase ?? "").trim();
-    if (passphrase === targetPassphrase) {
-      return { kind: "switched", network: details.network ?? targetNetwork, passphrase };
-    }
-    // No error, and still the wrong network: the operator dismissed the prompt.
-    return {
-      kind: "declined",
-      message: `Freighter is still on ${networkDisplayName({
-        passphrase,
-        ...(details.network !== undefined ? { name: details.network } : {}),
-      })}. The switch request was not approved.`,
-    };
-  } catch (error) {
-    return {
-      kind: "failed",
-      message: error instanceof Error ? error.message : String(error),
-    };
-  }
+  return confirmSwitchedNetwork(api, targetNetwork, targetPassphrase);
 }
 
 function readReplyError(reply: NetworkSwitchReply): string | null {
@@ -263,12 +305,20 @@ function readReplyError(reply: NetworkSwitchReply): string | null {
  * It matters because the two need different follow-ups: one is "click Allow and
  * try again", the other is "check your wallet install", and reporting a
  * declined request as a failure teaches the operator to distrust the button.
+ *
+ * @param message - Error message returned or thrown by the wallet API.
+ * @returns `"declined"` when the message indicates user cancellation, otherwise `"failed"`.
  */
 export function classifySwitchFailure(message: string): "declined" | "failed" {
   return /reject|denied|declin|cancel|abort|dismiss/i.test(message) ? "declined" : "failed";
 }
 
-/** The outcome phrased for the panel: what happened, and what to do next. */
+/**
+ * Format a network-switch outcome into a status tone and operator message.
+ *
+ * @param outcome - Result from `requestFreighterNetworkSwitch`.
+ * @returns UI banner tone and human-readable status text.
+ */
 export function describeSwitchOutcome(outcome: NetworkSwitchOutcome): {
   tone: "ok" | "warn" | "danger";
   text: string;
@@ -293,7 +343,12 @@ export function describeSwitchOutcome(outcome: NetworkSwitchOutcome): {
   }
 }
 
-/** Load Freighter's API through the injected loader, swallowing a missing extension. */
+/**
+ * Load Freighter's API through the injected loader, returning `null` if unavailable.
+ *
+ * @param loader - Async factory returning the Freighter API module, or `null`.
+ * @returns Loaded `FreighterNetworkApi` instance or `null` when missing/failed.
+ */
 export async function loadFreighterNetworkApi(
   loader: (() => Promise<FreighterApiModule>) | null,
 ): Promise<FreighterNetworkApi | null> {

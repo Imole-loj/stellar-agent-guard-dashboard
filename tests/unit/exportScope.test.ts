@@ -15,12 +15,20 @@ import type { GuardEvent } from "stellar-agent-guard-sdk";
 import { withIdentity } from "../mocks/eventFixtures.ts";
 import { EVENT_EXPORT_COLUMNS, eventsToCsv, eventsToJson } from "../../lib/guard/eventExport.ts";
 import {
+  DIAGNOSTIC_ROW_STATEMENT,
+  EXPORT_FORMAT_SCHEMAS,
   EXPORT_OMITTED_FIELDS,
+  INVALID_RANGE_LABEL,
   buildExportScope,
   describeExportScope,
   eventInstant,
+  exportFormatSchema,
+  exportFormatTitle,
+  findExportFormatSchema,
+  type ExportFormatId,
 } from "../../lib/guard/exportScope.ts";
 import type { TimeRange } from "../../lib/guard/ledgerTime.ts";
+import { canonicalUtc } from "../../lib/guard/time.ts";
 
 const GUARD = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
@@ -253,7 +261,11 @@ describe("the preview counts match the generated export", () => {
     assert.equal(json.rows.length, scope.rowCount);
     assert.deepEqual(
       json.rows.map((row) => row.ledger_closed_at),
-      scope.rows.map((event) => event.ledgerClosedAt),
+      // Issue #318: the export renders each time through `canonicalUtc`, so the
+      // parity this asserts is row-for-row identity of the *canonical* rendering
+      // of the previewed event's own time, not byte equality with whatever
+      // sub-second spelling the feed happened to carry.
+      scope.rows.map((event) => canonicalUtc(event.ledgerClosedAt)),
     );
     assert.deepEqual([...json.columns], [...EVENT_EXPORT_COLUMNS]);
   });
@@ -277,7 +289,7 @@ describe("the preview counts match the generated export", () => {
   });
 });
 
-describe("no secrets, wallet material, or browser-local data can be exported", () => {
+describe("the CSV and JSON exports carry no secrets, wallet material, or browser-local data", () => {
   test("the decoded payload is named as omitted and never appears in either format", () => {
     // Whatever an event's `data` carries — a caller address, a memo, a seed-like
     // string — the export must not echo it. This is the check the issue asks for:
@@ -304,8 +316,14 @@ describe("no secrets, wallet material, or browser-local data can be exported", (
   test("the preview states the omission in words the operator can check", () => {
     const lines = describeExportScope(buildExportScope({ events: [], range: RANGE }));
     const last = lines[lines.length - 1] ?? "";
-    assert.match(last, /Not exported: data/);
-    assert.match(last, /wallet material or secrets/);
+    assert.match(last, /Not exported by CSV or JSON: data/);
+    // The sentence used to promise that "no wallet material or secrets can
+    // appear" while sitting above four buttons, two of which write `data`.
+    // A preview has to hold for every download beneath it, so it now names the
+    // formats that omit the payload and the two that carry it;
+    // `exportDiagnosticOrigin.test.ts` reads that claim against real bytes.
+    assert.match(last, /NDJSON and audit log carry it/);
+    assert.doesNotMatch(last, /no wallet material or secrets can appear/);
   });
 
   test("nothing outside the offered events reaches the scope", () => {
@@ -317,5 +335,171 @@ describe("no secrets, wallet material, or browser-local data can be exported", (
     const b = buildExportScope({ events, range: RANGE });
     assert.equal(JSON.stringify(a), JSON.stringify(b));
     assert.equal(a.rows.length, 2);
+  });
+});
+
+describe("export format lookup (#712)", () => {
+  test("every declared format is found by its own id, exactly once", () => {
+    const ids = EXPORT_FORMAT_SCHEMAS.map((schema) => schema.id);
+    assert.deepEqual(ids, ["csv", "json", "ndjson", "audit"]);
+    for (const schema of EXPORT_FORMAT_SCHEMAS) {
+      assert.deepEqual(findExportFormatSchema(schema.id), { ok: true, schema });
+      assert.equal(exportFormatSchema(schema.id), schema);
+    }
+  });
+
+  test("an unknown id is a typed error that names the id, not a throw", () => {
+    for (const id of ["", "CSV", " csv", "xlsx", "__proto__", "toString"]) {
+      assert.deepEqual(findExportFormatSchema(id), { ok: false, error: "unknown-format", id });
+    }
+  });
+
+  test("the statically typed accessor refuses an id that bypassed the type system", () => {
+    const bogus = "xlsx" as ExportFormatId;
+    assert.throws(() => exportFormatSchema(bogus), /no export schema for "xlsx"/);
+    assert.throws(() => exportFormatTitle(bogus), /no export schema for "xlsx"/);
+  });
+
+  test("the tooltip states the field count, the origin fields, and the payload claim", () => {
+    const csv = exportFormatTitle("csv");
+    assert.ok(csv.startsWith(`Export CSV writes ${EVENT_EXPORT_COLUMNS.length} field(s): `));
+    assert.match(csv, /origin in source, without the decoded event payload/);
+    assert.match(
+      exportFormatTitle("audit"),
+      /origin in source and timestampSource, including the decoded event payload/,
+    );
+  });
+});
+
+describe("unusable range bounds are reported, not thrown (#712)", () => {
+  const events = [closedAt(T0), refused(null)];
+  const badBounds = [
+    ["NaN", Number.NaN],
+    ["Infinity", Number.POSITIVE_INFINITY],
+    ["-Infinity", Number.NEGATIVE_INFINITY],
+    ["one second past the last Date", 8_640_000_000_001],
+  ] as const;
+
+  for (const [name, bad] of badBounds) {
+    test(`${name} on either side selects nothing and says why`, () => {
+      for (const range of [
+        { fromUnixSecs: bad, toUnixSecs: null },
+        { fromUnixSecs: T0, toUnixSecs: bad },
+      ]) {
+        const scope = buildExportScope({ events, range, rangeLabel: "Last 24 Hours" });
+        assert.equal(scope.rangeError, "invalid-bound");
+        assert.deepEqual(scope.rows, [], "a bad bound must never widen the export");
+        assert.equal(scope.rowCount, 0);
+        assert.equal(scope.considered, 2);
+        assert.equal(scope.undatedIncluded, 0);
+        assert.equal(scope.excludedByRange, 0, "no range was applied, so none excluded a row");
+        assert.equal(scope.unbounded, false);
+        assert.equal(scope.rangeLabel, INVALID_RANGE_LABEL, "the caller's label would be untrue");
+        const lines = describeExportScope(scope);
+        assert.equal(lines[0], `Time range: ${INVALID_RANGE_LABEL}`);
+        assert.equal(lines[1], "0 of 2 event(s) in scope");
+      }
+    });
+  }
+
+  test("the epoch and the extreme representable instants are still valid bounds", () => {
+    const scope = buildExportScope({
+      events,
+      range: { fromUnixSecs: 0, toUnixSecs: 8_640_000_000_000 },
+    });
+    assert.equal(scope.rangeError, null);
+    assert.equal(scope.unbounded, false, "zero is a bound, not an absent one");
+    assert.equal(scope.fromIso, "1970-01-01T00:00:00.000Z");
+    assert.equal(scope.toIso, "+275760-09-13T00:00:00.000Z");
+    assert.equal(scope.rowCount, 2);
+  });
+});
+
+describe("range and event edge cases (#712)", () => {
+  test("a zero-width range keeps only the event at that exact instant", () => {
+    const scope = buildExportScope({
+      events: [closedAt(T0 - 1), closedAt(T0), closedAt(T0 + 1)],
+      range: { fromUnixSecs: T0, toUnixSecs: T0 },
+    });
+    assert.deepEqual(
+      scope.rows.map((event) => event.ledgerClosedAt),
+      [isoAt(T0)],
+    );
+  });
+
+  test("the upper bound is exact to the millisecond", () => {
+    const at = (ms: number) =>
+      closedAt(T0, { ledgerClosedAt: new Date(T0 * 1000 + ms).toISOString() });
+    const scope = buildExportScope({
+      events: [at(0), at(1)],
+      range: { fromUnixSecs: null, toUnixSecs: T0 },
+    });
+    assert.equal(scope.rowCount, 1);
+    assert.equal(scope.excludedByRange, 1);
+  });
+
+  test("an inverted range selects no dated row", () => {
+    const scope = buildExportScope({
+      events: [closedAt(T0), closedAt(T0 + 50)],
+      range: { fromUnixSecs: T0 + 100, toUnixSecs: T0 },
+    });
+    assert.equal(scope.rowCount, 0);
+    assert.equal(scope.excludedByRange, 2);
+    assert.equal(scope.rangeError, null);
+  });
+
+  test("a range with both sides open is unbounded but is not called the live tail", () => {
+    const scope = buildExportScope({
+      events: [closedAt(T0)],
+      range: { fromUnixSecs: null, toUnixSecs: null },
+    });
+    assert.equal(scope.unbounded, true);
+    assert.equal(scope.rangeLabel, "the beginning → now");
+    assert.equal(scope.rowCount, 1);
+  });
+
+  test("an unparseable close time is kept rather than silently dropped", () => {
+    const scope = buildExportScope({
+      events: [closedAt(T0, { ledgerClosedAt: "not-a-time" })],
+      range: RANGE,
+    });
+    assert.equal(scope.rowCount, 1);
+    assert.equal(scope.excludedByRange, 0);
+    assert.equal(scope.undatedIncluded, 0, "it carries a stamp, only an unreadable one");
+  });
+
+  test("the close time wins over the observation stamp when they disagree", () => {
+    const event = closedAt(T0, { observedAt: isoAt(T0 + 9_999) });
+    assert.equal(eventInstant(event), isoAt(T0));
+    assert.equal(buildExportScope({ events: [event], range: RANGE }).rowCount, 1);
+  });
+
+  test("the offered events are not mutated and rows keep their identity", () => {
+    const events = Object.freeze([closedAt(T0 + 2), closedAt(T0 + 1)]);
+    const scope = buildExportScope({ events, range: RANGE });
+    assert.notEqual(scope.rows, events);
+    assert.equal(scope.rows[0], events[0]);
+    assert.equal(scope.rows[1], events[1]);
+  });
+});
+
+describe("the preview's lines (#712)", () => {
+  test("a clean scope omits the exclusion clause and the undated line", () => {
+    const lines = describeExportScope(
+      buildExportScope({ events: [closedAt(T0 + 1)], range: RANGE }),
+    );
+    assert.equal(lines[1], "1 of 1 event(s) in scope");
+    assert.equal(lines[2], "Diagnostics: none in range");
+    assert.doesNotMatch(lines.join("\n"), /undated/);
+  });
+
+  test("CSV and JSON share one field line; the payload-carrying formats get their own", () => {
+    const lines = describeExportScope(buildExportScope({ events: [] }));
+    const fields = lines.filter((line) => line.startsWith("Fields ("));
+    assert.equal(fields.length, 3);
+    assert.match(fields[0] ?? "", /^Fields \(csv, json\): .*no decoded payload$/);
+    assert.match(fields[1] ?? "", /^Fields \(ndjson\): .*and the decoded payload$/);
+    assert.match(fields[2] ?? "", /^Fields \(audit log\): .*"source" and "timestampSource"/);
+    assert.ok(lines.includes(DIAGNOSTIC_ROW_STATEMENT));
   });
 });

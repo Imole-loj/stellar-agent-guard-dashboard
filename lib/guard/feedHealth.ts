@@ -111,6 +111,16 @@ function toMs(iso: string | null): number | null {
   return Number.isNaN(ms) ? null : ms;
 }
 
+/**
+ * How long ago `thenMs` was, or an admission that it cannot be told.
+ *
+ * The shared formatters convert through `BigInt`, which throws on a non-finite
+ * number; an unusable clock must cost the header its age, not its rendering.
+ */
+function sinceOrUnknown(thenMs: number, nowMs: number): string {
+  return Number.isFinite(nowMs) ? sinceWords(thenMs, nowMs) : "at an unknown time";
+}
+
 /** The wording used whenever a feed is not watching, shared by both producers. */
 export const POLL_OFF_TEXT = "Not watching this feed. No events are being polled.";
 
@@ -138,6 +148,10 @@ export const POLL_OFF: PollHealth = {
  * is more informative than an absence we inferred), and a success newer than the
  * failure outranks the failure — that is the recovery case. `overdue` is only
  * reached while watching, because a stopped feed is not late, it is stopped.
+ *
+ * Never throws: an unreadable stamp counts as absent, and a non-finite `nowMs`
+ * reads as `overdue`, because a success that cannot be dated is not evidence of
+ * a live feed.
  */
 export function pollHealth(input: PollHealthInput): PollHealth {
   const overdueAfterMs = input.overdueAfterMs ?? Math.max(input.intervalMs, 1) * OVERDUE_INTERVALS;
@@ -165,7 +179,7 @@ export function pollHealth(input: PollHealthInput): PollHealth {
   const failedAfterSuccess = failureMs !== null && (successMs === null || failureMs >= successMs);
 
   if (failedAfterSuccess) {
-    const since = failureMs === null ? "" : ` ${sinceWords(failureMs, input.nowMs)}`;
+    const since = ` ${sinceOrUnknown(failureMs, input.nowMs)}`;
     return {
       ...base,
       phase: "failing",
@@ -189,9 +203,11 @@ export function pollHealth(input: PollHealthInput): PollHealth {
     };
   }
 
-  const ageMs = input.nowMs - successMs;
-  if (ageMs > overdueAfterMs) {
-    const since = formatTimeAgo(Math.floor(successMs / 1000), Math.floor(input.nowMs / 1000));
+  const clockUsable = Number.isFinite(input.nowMs);
+  if (!clockUsable || input.nowMs - successMs > overdueAfterMs) {
+    const since = clockUsable
+      ? formatTimeAgo(Math.floor(successMs / 1000), Math.floor(input.nowMs / 1000))
+      : "an unknown time";
     return {
       ...base,
       phase: "overdue",

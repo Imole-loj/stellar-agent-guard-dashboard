@@ -25,7 +25,7 @@
 
 import { StrKey, type rpc } from "@stellar/stellar-sdk";
 import { readStatus } from "./chain.ts";
-import { validateLabel } from "./inputSanitizer.ts";
+import { redactDiagnostics, validateLabel } from "./inputSanitizer.ts";
 import { NETWORK } from "./network.ts";
 import type { RegistryChangeNotice } from "./tabSync.ts";
 import {
@@ -46,6 +46,56 @@ export type AddGuardKind = "invalid" | "unreachable";
 
 export type LiveCheck = { ok: true } | { ok: false; error: string };
 
+/** The canonical length of a Soroban contract StrKey (`C…`). */
+export const GUARD_ADDRESS_LENGTH = 56;
+
+/** Upper bound on raw operator input, checked before any parsing work. */
+export const MAX_GUARD_ADDRESS_INPUT_LENGTH = 128;
+
+/** The one refusal used for every malformed guard address. */
+export const INVALID_GUARD_ADDRESS_ERROR =
+  "That is not a valid Soroban contract address (a C… StrKey).";
+
+export type GuardAddressCheck = { ok: true; address: string } | { ok: false; error: string };
+
+/**
+ * Validate and canonicalise a guard address before it is used anywhere.
+ *
+ * The input is untrusted text: it may be a non-string from imported JSON, an
+ * overlong payload, a value carrying invisible/control characters, or a string
+ * with internal whitespace. All of those are refused before any StrKey or RPC
+ * work. Surrounding whitespace is trimmed, and the returned value is the exact
+ * canonical address that was validated, so callers never keep the raw string.
+ */
+export function normalizeGuardAddress(value: unknown): GuardAddressCheck {
+  if (typeof value !== "string") {
+    return { ok: false, error: INVALID_GUARD_ADDRESS_ERROR };
+  }
+  if (value.length > MAX_GUARD_ADDRESS_INPUT_LENGTH) {
+    return { ok: false, error: INVALID_GUARD_ADDRESS_ERROR };
+  }
+  // Control, format, line-separator and paragraph-separator characters must
+  // never ride along with an address (homoglyph/display spoofing, log injection).
+  if (/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value)) {
+    return { ok: false, error: INVALID_GUARD_ADDRESS_ERROR };
+  }
+  const candidate = value.trim();
+  if (candidate.length !== GUARD_ADDRESS_LENGTH) {
+    return { ok: false, error: INVALID_GUARD_ADDRESS_ERROR };
+  }
+  if (/\s/.test(candidate) || !looksLikeContractAddress(candidate)) {
+    return { ok: false, error: INVALID_GUARD_ADDRESS_ERROR };
+  }
+  try {
+    if (!StrKey.isValidContract(candidate)) {
+      return { ok: false, error: INVALID_GUARD_ADDRESS_ERROR };
+    }
+  } catch {
+    return { ok: false, error: INVALID_GUARD_ADDRESS_ERROR };
+  }
+  return { ok: true, address: candidate };
+}
+
 /**
  * A well-formed Soroban contract address: the fast `C…` shape check plus the
  * SDK's StrKey checksum. A string that only matches the regex (a typo'd
@@ -53,13 +103,7 @@ export type LiveCheck = { ok: true } | { ok: false; error: string };
  * "invalid" answer instantly rather than an "unreachable" one.
  */
 export function isValidGuardAddress(value: string): boolean {
-  const candidate = value.trim();
-  if (!looksLikeContractAddress(candidate)) return false;
-  try {
-    return StrKey.isValidContract(candidate);
-  } catch {
-    return false;
-  }
+  return normalizeGuardAddress(value).ok;
 }
 
 /**
@@ -70,14 +114,12 @@ export function isValidGuardAddress(value: string): boolean {
  * `status` entrypoint) and a transport failure are both refusals — the console
  * must not remember an address it could not confirm.
  */
-export async function verifyGuardIsLive(server: rpc.Server, address: string): Promise<LiveCheck> {
-  const candidate = address.trim();
-  if (!isValidGuardAddress(candidate)) {
-    return {
-      ok: false,
-      error: "That is not a valid Soroban contract address (a C… StrKey).",
-    };
+export async function verifyGuardIsLive(server: rpc.Server, address: unknown): Promise<LiveCheck> {
+  const checked = normalizeGuardAddress(address);
+  if (!checked.ok) {
+    return { ok: false, error: checked.error };
   }
+  const candidate = checked.address;
   const result = await readStatus(server, candidate);
   if (!result.ok) {
     return { ok: false, error: `the guard did not answer status(): ${result.error}` };
@@ -112,20 +154,36 @@ export type AddGuardResult =
  * saved list is untouched. No signature is requested at any point.
  */
 export async function addGuard(params: AddGuardParams): Promise<AddGuardResult> {
-  const address = params.address.trim();
+  const addressCheck = normalizeGuardAddress(params.address);
+  if (!addressCheck.ok) {
+    return { ok: false, kind: "invalid", error: addressCheck.error };
+  }
+  const address = addressCheck.address;
   // The label is screened before any RPC call: a name carrying invisible or
   // control characters (issue #384) is refused with the same field-level
   // message the address book shows, and nothing is read or remembered.
   if (params.label !== undefined) {
+    if (typeof params.label !== "string") {
+      return { ok: false, kind: "invalid", error: "A guard label must be text." };
+    }
     const labelCheck = validateLabel(params.label);
     if (!labelCheck.ok) return { ok: false, kind: "invalid", error: labelCheck.error };
+  }
+  if (
+    params.network !== undefined &&
+    (typeof params.network !== "string" ||
+      params.network.trim() === "" ||
+      params.network.length > 64 ||
+      /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(params.network))
+  ) {
+    return { ok: false, kind: "invalid", error: "That is not a valid network name." };
   }
   const label = (params.label ?? "").trim() || defaultGuardLabel(address);
   const check = await verifyGuardIsLive(params.server, address);
   if (!check.ok) {
     return {
       ok: false,
-      kind: isValidGuardAddress(address) ? "unreachable" : "invalid",
+      kind: "unreachable",
       error: check.error,
     };
   }
@@ -215,6 +273,8 @@ export function planBulkCleanup(params: {
   const targets: string[] = [];
   const seen = new Set<string>();
   for (const candidate of params.selected) {
+    // Imported or caller-supplied selections may not be strings at runtime.
+    if (typeof candidate !== "string") continue;
     const trimmed = candidate.trim();
     if (trimmed === "" || seen.has(trimmed)) continue;
     seen.add(trimmed);
@@ -371,6 +431,20 @@ export interface RegistryMergePreview {
  *
  * Pure: makes zero writes to storage. On cancel or invalid input, registry is unchanged.
  */
+/** Deep-copy rejected import input with secret-like strings redacted. */
+function redactImportInput(input: unknown): unknown {
+  if (typeof input === "string") return redactDiagnostics(input);
+  if (Array.isArray(input)) return input.map((entry) => redactImportInput(entry));
+  if (typeof input === "object" && input !== null) {
+    const redacted: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(input)) {
+      redacted[key] = redactImportInput(value);
+    }
+    return redacted;
+  }
+  return input;
+}
+
 export function previewRegistryMerge(
   currentInstances: readonly GuardInstance[],
   importedData: unknown,
@@ -417,14 +491,49 @@ export function previewRegistryMerge(
       continue;
     }
     const record = item as Record<string, unknown>;
-    const rawAddress = String(record.guard || record.address || "").trim();
-    const rawLabel = String(record.label || record.name || defaultGuardLabel(rawAddress)).trim();
-    const network = String(record.network || activeNetwork).trim();
-
-    if (!isValidGuardAddress(rawAddress)) {
-      invalid.push({ input: item, reason: `Invalid Soroban contract address: ${rawAddress}` });
+    const addressValue = record.guard ?? record.address ?? "";
+    if (typeof addressValue !== "string") {
+      invalid.push({ input: redactImportInput(item), reason: "Guard address must be text" });
       continue;
     }
+    const addressCheck = normalizeGuardAddress(addressValue);
+    if (!addressCheck.ok) {
+      // Never echo the rejected value back: it may itself be a mistyped secret.
+      invalid.push({ input: redactImportInput(item), reason: "Invalid Soroban contract address" });
+      continue;
+    }
+    const rawAddress = addressCheck.address;
+    const labelValue = record.label ?? record.name;
+    if (labelValue !== undefined && typeof labelValue !== "string") {
+      invalid.push({ input: redactImportInput(item), reason: "Guard label must be text" });
+      continue;
+    }
+    const rawLabel =
+      typeof labelValue === "string" && labelValue.trim() !== ""
+        ? labelValue.trim()
+        : defaultGuardLabel(rawAddress);
+    const labelCheck = validateLabel(rawLabel);
+    if (!labelCheck.ok) {
+      invalid.push({
+        input: redactImportInput(item),
+        reason: `Invalid guard label: ${labelCheck.error}`,
+      });
+      continue;
+    }
+    const networkValue = record.network ?? activeNetwork;
+    if (
+      typeof networkValue !== "string" ||
+      networkValue.trim() === "" ||
+      networkValue.length > 64 ||
+      /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(networkValue)
+    ) {
+      invalid.push({
+        input: redactImportInput(item),
+        reason: "Guard network must be a short text name",
+      });
+      continue;
+    }
+    const network = networkValue.trim();
 
     if (seenInBatch.has(rawAddress)) {
       skips.push({ guard: rawAddress, reason: "Duplicate entry within imported batch" });

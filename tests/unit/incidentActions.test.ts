@@ -406,3 +406,96 @@ test("flagsFromStatus makes a failed read all-null rather than all-false", () =>
     flags(false, true, false),
   );
 });
+
+// ── Characterization tests (#728) ───────────────────────────────────────────
+
+test("planIncidentActions treats non-null empty preflightUnavailable as unavailable and preserves offer shapes", () => {
+  const blocked = plan(flags(false, false, true), { preflightUnavailable: "" });
+  assert.equal(blocked.offers.length, 0);
+  assert.deepEqual(
+    blocked.refusals.map((r) => [r.id, r.reason]),
+    INCIDENT_ACTION_IDS.map((id) => [id, ""]),
+  );
+
+  const partial = plan(flags(null, true, true));
+  assert.deepEqual(
+    partial.offers.map((o) => [o.id, o.unbackedByRead, o.handoff]),
+    [
+      [
+        "freeze",
+        true,
+        {
+          kind: "focus",
+          panel: "panic",
+          anchor: INCIDENT_FREEZE_ANCHOR,
+          destination: "Emergency",
+        },
+      ],
+      ["revoke-policy", false, { kind: "route", href: "/configure", destination: "Configure" }],
+    ],
+  );
+  assert.deepEqual(
+    partial.refusals.map((r) => r.id),
+    ["unfreeze"],
+  );
+});
+
+test("incidentSituation boundary combinations for partial and null flags", () => {
+  assert.equal(
+    incidentSituation(flags(null, null, false)),
+    "No live status read yet — nothing below is backed by chain state.",
+  );
+  assert.equal(
+    incidentSituation(flags(false, null, true)),
+    "Chain currently reports: the account is not admin-frozen.",
+  );
+  assert.equal(
+    incidentSituation(flags(null, false, false)),
+    "Chain currently reports: the admin freeze is unread; the heartbeat is current; no policy is installed, so the account is in default deny.",
+  );
+});
+
+test("describeIncidentBasis handles future readAt timestamps and empty non-null errors", () => {
+  const readAt = "2026-11-23T10:00:00.000Z";
+  const futureRead = describeIncidentBasis({
+    readAt,
+    error: null,
+    nowMs: Date.parse(readAt) - 60_000,
+  });
+  assert.equal(futureRead.kind, "read");
+  assert.equal(futureRead.words, "Decided from a status read just now.");
+
+  const emptyError = describeIncidentBasis({ readAt, error: "", nowMs: Date.parse(readAt) });
+  assert.equal(emptyError.kind, "failed");
+  assert.equal(emptyError.readAt, null);
+  assert.equal(emptyError.error, "");
+});
+
+test("compareIncidentRead reports cleared transitions and lets changed take precedence over uncomparable", () => {
+  const cleared = compareIncidentRead(flags(true, true, true), flags(false, false, false));
+  assert.equal(cleared.verdict, "changed");
+  assert.deepEqual(cleared.changed, [
+    "admin freeze cleared",
+    "dead-man switch cleared",
+    "installed policy cleared",
+  ]);
+  assert.deepEqual(cleared.uncomparable, []);
+
+  const mixed = compareIncidentRead(flags(false, null, true), flags(true, false, true));
+  assert.equal(mixed.verdict, "changed");
+  assert.deepEqual(mixed.changed, ["admin freeze set"]);
+  assert.deepEqual(mixed.uncomparable, ["dead-man switch"]);
+  assert.match(mixed.words, /admin freeze set/);
+});
+
+test("describeIncidentFlags renders all-false vocabulary in flag order", () => {
+  const rows = describeIncidentFlags(flags(false, false, false));
+  assert.deepEqual(
+    rows.map((r) => [r.label, r.words, r.unread]),
+    [
+      ["admin freeze", "clear", false],
+      ["dead-man switch", "within grace", false],
+      ["installed policy", "none", false],
+    ],
+  );
+});

@@ -60,6 +60,8 @@ test("returns warning for invalid (non-SAC) contract address", async () => {
   const res = await fetchTokenMetadata("http://rpc", "INVALID_CONTRACT");
   assert.ok(res.warning);
   assert.match(res.warning, /does not appear to be a valid SAC address/);
+  assert.match(res.warning, /local override/);
+  assert.doesNotMatch(res.warning, /applied by contract/);
 });
 
 test("returns fallback with warning when RPC call fails", async () => {
@@ -160,7 +162,63 @@ test("the cap display keeps the user's symbol, cap and canonical address", () =>
   assert.equal(display.approximate, "2.5 USDC");
   assert.equal(display.source, "live");
   assert.equal(display.freshness, "current");
+  assert.equal(display.decimalsVerified, true);
   assert.match(display.sourceLabel, /Live token metadata \(current\)/);
+});
+
+test("refreshed precision recalculates the display without changing the exact stroop cap", () => {
+  const cap = "9007199254741009";
+  const before = describeAssetCapMetadata({
+    contractId: CONTRACT,
+    symbol: "TOKEN",
+    maxCapStroops: cap,
+    metadata: {
+      decimals: 7,
+      symbol: "TOKEN",
+      name: "Token",
+      source: "live",
+      fetchedAt: 10_000,
+    },
+    now: 10_000,
+  });
+  const after = describeAssetCapMetadata({
+    contractId: CONTRACT,
+    symbol: "TOKEN",
+    maxCapStroops: cap,
+    metadata: {
+      decimals: 6,
+      symbol: "TOKEN",
+      name: "Token",
+      source: "live",
+      fetchedAt: 11_000,
+    },
+    now: 11_000,
+  });
+
+  assert.equal(before.maxCapStroops, cap);
+  assert.equal(after.maxCapStroops, cap);
+  assert.notEqual(before.approximate, after.approximate);
+});
+
+test("unknown precision does not produce a misleading display conversion", () => {
+  const display = describeAssetCapMetadata({
+    contractId: CONTRACT,
+    symbol: "UNKNOWN",
+    maxCapStroops: "0",
+    metadata: {
+      decimals: 7,
+      decimalsVerified: false,
+      symbol: "UNKNOWN",
+      name: "Unknown token",
+      source: "fallback",
+      fetchedAt: 10_000,
+    },
+    now: 10_000,
+  });
+
+  assert.equal(display.maxCapStroops, "0");
+  assert.equal(display.approximate, null);
+  assert.equal(display.decimalsVerified, false);
 });
 
 test("no metadata read renders an explicit not-read state, not a fake token", () => {
@@ -172,6 +230,7 @@ test("no metadata read renders an explicit not-read state, not a fake token", ()
   });
   assert.equal(display.source, null);
   assert.equal(display.approximate, null);
+  assert.equal(display.decimalsVerified, false);
   assert.equal(display.sourceLabel, "Token metadata not read yet");
 });
 
@@ -180,6 +239,7 @@ test("stroop formatting trims zeros and refuses malformed input", () => {
   assert.equal(formatTokenAmount("10000000", 7), "1");
   assert.equal(formatTokenAmount("42", 0), "42");
   assert.equal(formatTokenAmount("1", 7), "0.0000001");
+  assert.equal(formatTokenAmount("0", 7), "0");
   assert.equal(formatTokenAmount("not-a-number", 7), null);
   assert.equal(formatTokenAmount("12", -1), null);
 });

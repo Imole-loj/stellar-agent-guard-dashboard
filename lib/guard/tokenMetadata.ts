@@ -1,7 +1,7 @@
 /**
  * Token metadata is a *display* aid, never policy data (issue #361).
  *
- * The cap an operator installs is a stroop integer against a contract address;
+ * A per-asset cap override is a stroop integer associated with a contract address;
  * the friendly symbol and decimals are read from the token contract and can be
  * missing, stale, or change. This module therefore attaches provenance to every
  * read — live, fallback, or unavailable — and keeps the freshness explicit, so
@@ -20,6 +20,8 @@ export type TokenMetadataFreshness = "current" | "stale";
 
 export interface TokenMetadata {
   decimals: number;
+  /** Whether the decimals value came from a valid token response rather than a fallback. */
+  decimalsVerified?: boolean;
   symbol: string;
   name: string;
   warning?: string;
@@ -70,9 +72,10 @@ export async function fetchTokenMetadata(
   if (!isSACAddress(contractId)) {
     const meta: TokenMetadata = {
       decimals: 7,
+      decimalsVerified: false,
       symbol: "UNKNOWN",
       name: "Unknown Token",
-      warning: `Contract "${contractId}" does not appear to be a valid SAC address. Metadata is unavailable; the cap is still applied by contract address.`,
+      warning: `Contract "${contractId}" does not appear to be a valid SAC address. Metadata is unavailable; the cap remains an unchanged local override associated with this address.`,
       source: "unavailable",
       fetchedAt: now,
     };
@@ -111,6 +114,7 @@ export async function fetchTokenMetadata(
 
     const meta: TokenMetadata = {
       decimals: decimals ?? 7,
+      decimalsVerified: decimals !== null,
       symbol: symbolText || "UNKNOWN",
       name: nameText || "Unknown token",
       ...(missing.length > 0
@@ -127,6 +131,7 @@ export async function fetchTokenMetadata(
     const detail = error instanceof Error ? ` (${error.message})` : "";
     const meta: TokenMetadata = {
       decimals: 7,
+      decimalsVerified: false,
       symbol: "UNKNOWN",
       name: "Unknown token",
       warning: `Failed to query token metadata for "${contractId}" via Soroban RPC${detail}. Using fallback values; the cap is unchanged.`,
@@ -201,6 +206,8 @@ export interface AssetCapMetadataDisplay {
   maxCapStroops: string;
   /** A human-readable approximation derived from metadata decimals, if known. */
   approximate: string | null;
+  /** Whether the token's decimal precision was actually read from the contract. */
+  decimalsVerified: boolean;
   source: TokenMetadataSource | null;
   sourceLabel: string;
   freshness: TokenMetadataFreshness | null;
@@ -228,6 +235,7 @@ export function describeAssetCapMetadata(params: {
       symbol,
       maxCapStroops,
       approximate: null,
+      decimalsVerified: false,
       source: null,
       sourceLabel: "Token metadata not read yet",
       freshness: null,
@@ -236,12 +244,14 @@ export function describeAssetCapMetadata(params: {
   }
 
   const freshness = metadataFreshness(metadata, params.now);
-  const amount = formatTokenAmount(maxCapStroops, metadata.decimals);
+  const decimalsVerified = metadata.decimalsVerified ?? metadata.source === "live";
+  const amount = decimalsVerified ? formatTokenAmount(maxCapStroops, metadata.decimals) : null;
   return {
     contractId,
     symbol,
     maxCapStroops,
     approximate: amount === null ? null : `${amount} ${metadata.symbol}`.trim(),
+    decimalsVerified,
     source: metadata.source,
     sourceLabel: metadataSourceLabel(metadata, freshness),
     freshness,

@@ -4,6 +4,8 @@ import { Contract, rpc, xdr } from "@stellar/stellar-sdk";
 import { GUARD_EVENT_TOPICS } from "stellar-agent-guard-sdk";
 import {
   EVENT_DETAIL_MAX_PAGES,
+  EVENT_DETAIL_PAGE_LIMIT,
+  EVENT_LINK_EVENT,
   decodeEventLink,
   eventHref,
   eventLinkQuery,
@@ -12,6 +14,7 @@ import {
   loadEventDetail,
   mergeEventParam,
   parseEventLocator,
+  writeEventLink,
 } from "../../lib/guard/eventLink.ts";
 import type { TelemetryEvent } from "../../lib/guard/telemetry.ts";
 import { NETWORK } from "../../lib/guard/network.ts";
@@ -476,5 +479,309 @@ describe("loadEventDetail", () => {
       locator: { kind: "ledger", ledger: 51, transactionHash: hashAt(51), topic: HEARTBEAT },
     });
     assert.equal(detail.status === "unavailable" ? detail.reason : null, "not_found");
+  });
+});
+
+describe("locator validation boundaries", () => {
+  test("surrounding whitespace is trimmed before validation", () => {
+    assert.deepEqual(parseEventLocator(`  ${LOCATOR}  `).status, "valid");
+    const parsed = parseEventLocator(`  ${LOCATOR}  `);
+    assert.deepEqual(parsed.status === "valid" ? parsed.locator : null, {
+      kind: "ledger",
+      ledger: 51,
+      transactionHash: hashAt(51),
+      topic: HEARTBEAT,
+    });
+  });
+
+  test("a diagnostic digest is lower-cased like a transaction hash", () => {
+    assert.deepEqual(parseEventLocator(`diag:${"A".repeat(64)}`), {
+      status: "valid",
+      locator: { kind: "diagnostic", digest: "a".repeat(64) },
+    });
+  });
+
+  test("accepts every topic this build knows", () => {
+    for (const topic of Object.values(GUARD_EVENT_TOPICS)) {
+      assert.equal(parseEventLocator(`51:${hashAt(51)}:${topic}`).status, "valid", topic);
+    }
+  });
+
+  test("accepts the smallest and largest ledger shapes, rejects one digit more", () => {
+    assert.equal(parseEventLocator(`1:${hashAt(51)}:${HEARTBEAT}`).status, "valid");
+    assert.equal(
+      parseEventLocator(`9999999999999999999:${hashAt(51)}:${HEARTBEAT}`).status,
+      "valid",
+    );
+    assert.equal(
+      parseEventLocator(`10000000000000000000:${hashAt(51)}:${HEARTBEAT}`).status,
+      "malformed",
+    );
+  });
+
+  test("the length ceiling is exact at 200 characters", () => {
+    const atLimit = parseEventLocator(`diag:${"a".repeat(195)}`);
+    assert.equal(atLimit.status, "malformed");
+    assert.match(atLimit.status === "malformed" ? atLimit.reason : "", /64 hex/);
+    const over = `diag:${"a".repeat(196)}`;
+    assert.deepEqual(parseEventLocator(over), {
+      status: "malformed",
+      raw: over,
+      reason: "event locator too long",
+    });
+  });
+});
+
+describe("eventLocatorFor boundaries", () => {
+  test("normalises an upper-case hash and accepts ledger one", () => {
+    const event = row({ ledger: 1, transactionHash: hashAt(1).toUpperCase() });
+    assert.equal(eventLocatorFor(event), `1:${hashAt(1)}:${HEARTBEAT}`);
+  });
+
+  test("a diagnostic row with a ledger still has no link", () => {
+    assert.equal(eventLocatorFor(row({ source: "diagnostic" })), null);
+  });
+
+  test("an absent ledger or hash is refused", () => {
+    assert.equal(eventLocatorFor(row({ ledger: undefined as unknown as number })), null);
+    assert.equal(eventLocatorFor(row({ transactionHash: undefined as unknown as string })), null);
+  });
+});
+
+describe("link encode/decode boundaries", () => {
+  test("a minted query decodes back to the same locator", () => {
+    const link = decodeEventLink(`?${eventLinkQuery(GUARD, LOCATOR)}`);
+    assert.equal(link.status, "ready");
+    assert.deepEqual(link.status === "ready" ? link.locator : null, {
+      kind: "ledger",
+      ledger: 51,
+      transactionHash: hashAt(51),
+      topic: HEARTBEAT,
+    });
+  });
+
+  test("a diagnostic locator is trimmed when encoded", () => {
+    const digest = "A".repeat(64);
+    const query = eventLinkQuery(GUARD, `  diag:${digest}  `)!;
+    assert.equal(new URLSearchParams(query).get("event"), `diag:${digest}`);
+  });
+
+  test("an empty network is ignored", () => {
+    for (const network of ["", "   "]) {
+      const link = decodeEventLink(
+        `?network=${encodeURIComponent(network)}&guard=${GUARD}&event=${encodeURIComponent(LOCATOR)}`,
+      );
+      assert.equal(link.status, "ready", JSON.stringify(network));
+    }
+  });
+
+  test("whitespace around the guard and locator is trimmed in the ready link", () => {
+    const link = decodeEventLink(
+      `?guard=${encodeURIComponent(`  ${GUARD}  `)}&event=${encodeURIComponent(`  ${LOCATOR}  `)}`,
+    );
+    assert.equal(link.status, "ready");
+    if (link.status === "ready") {
+      assert.equal(link.guard, GUARD);
+      assert.equal(link.raw, LOCATOR);
+    }
+  });
+
+  test("identical duplicate locators are still ambiguous", () => {
+    const link = decodeEventLink(
+      `?guard=${GUARD}&event=${encodeURIComponent(LOCATOR)}&event=${encodeURIComponent(LOCATOR)}`,
+    );
+    assert.equal(link.status === "invalid" ? link.parameter : null, "event");
+  });
+
+  test("a whitespace-only locator is absent even with a guard", () => {
+    assert.deepEqual(decodeEventLink(`?guard=${GUARD}&event=%20%20`), { status: "absent" });
+  });
+
+  test("a diagnostic locator decodes and a malformed one names the event", () => {
+    const digest = "a".repeat(64);
+    const ready = decodeEventLink(`?guard=${GUARD}&event=diag:${digest}`);
+    assert.deepEqual(ready.status === "ready" ? ready.locator : null, {
+      kind: "diagnostic",
+      digest,
+    });
+    const bad = decodeEventLink(`?guard=${GUARD}&event=diag:xyz`);
+    assert.equal(bad.status === "invalid" ? bad.parameter : null, "event");
+  });
+
+  test("network is blamed before a missing guard", () => {
+    const link = decodeEventLink(`?network=mainnet&event=${encodeURIComponent(LOCATOR)}`);
+    assert.equal(link.status === "invalid" ? link.parameter : null, "network");
+  });
+});
+
+describe("mergeEventParam boundaries", () => {
+  test("an empty search adds only the locator", () => {
+    assert.equal(mergeEventParam("", LOCATOR), `event=${encodeURIComponent(LOCATOR)}`);
+  });
+
+  test("deleting when no locator exists is a no-op", () => {
+    const search = `guard=${GUARD}&tab=telemetry`;
+    assert.equal(mergeEventParam(search, null), search);
+    assert.equal(mergeEventParam(search, ""), search);
+  });
+});
+
+describe("writeEventLink (the browser binding)", () => {
+  function installFakeWindow(href: string) {
+    const url = new URL(href);
+    const replaced: string[] = [];
+    const dispatched: string[] = [];
+    const location = {
+      get pathname() {
+        return url.pathname;
+      },
+      get search() {
+        return url.search;
+      },
+      get hash() {
+        return url.hash;
+      },
+    };
+    const fake = {
+      location,
+      history: {
+        state: { preserved: true },
+        replaceState(state: unknown, _title: string, next: string) {
+          assert.deepEqual(state, { preserved: true });
+          replaced.push(next);
+          const target = new URL(next, url);
+          url.pathname = target.pathname;
+          url.search = target.search;
+          url.hash = target.hash;
+        },
+      },
+      Event: class Event {
+        constructor(readonly type: string) {}
+      },
+      dispatchEvent(event: { type: string }) {
+        dispatched.push(event.type);
+        return true;
+      },
+    } as unknown as Window & typeof globalThis;
+    Object.defineProperty(globalThis, "window", {
+      value: fake,
+      configurable: true,
+      writable: true,
+    });
+    return {
+      replaced,
+      dispatched,
+      dispose() {
+        Reflect.deleteProperty(globalThis, "window");
+      },
+    };
+  }
+
+  test("writes the locator with replaceState and announces the change", () => {
+    const fake = installFakeWindow("https://guard.example/configure#feed");
+    try {
+      writeEventLink(LOCATOR);
+      assert.deepEqual(fake.replaced, [`/configure?event=${encodeURIComponent(LOCATOR)}#feed`]);
+      assert.deepEqual(fake.dispatched, [EVENT_LINK_EVENT]);
+    } finally {
+      fake.dispose();
+    }
+  });
+
+  test("closing the link deletes only the locator and still announces", () => {
+    const fake = installFakeWindow(
+      `https://guard.example/configure?guard=${GUARD}&event=${encodeURIComponent(LOCATOR)}#feed`,
+    );
+    try {
+      writeEventLink(null);
+      assert.deepEqual(fake.replaced, [`/configure?guard=${GUARD}#feed`]);
+      assert.deepEqual(fake.dispatched, [EVENT_LINK_EVENT]);
+    } finally {
+      fake.dispose();
+    }
+  });
+
+  test("a no-op write neither replaces history nor announces", () => {
+    const fake = installFakeWindow(`https://guard.example/?event=${encodeURIComponent(LOCATOR)}`);
+    try {
+      writeEventLink(LOCATOR);
+      assert.deepEqual(fake.replaced, []);
+      assert.deepEqual(fake.dispatched, []);
+    } finally {
+      fake.dispose();
+    }
+  });
+
+  test("is a silent no-op during server rendering", () => {
+    Reflect.deleteProperty(globalThis, "window");
+    assert.doesNotThrow(() => writeEventLink(LOCATOR));
+  });
+});
+
+describe("loadEventDetail boundaries", () => {
+  const locator = {
+    kind: "ledger" as const,
+    ledger: 51,
+    transactionHash: hashAt(51),
+    topic: HEARTBEAT,
+  };
+
+  test("a match wins even when the page claims an older retention boundary", async () => {
+    const { server } = scriptedServer([
+      { events: [{ ledger: 51 }], latestLedger: 900, oldestLedger: 800 },
+    ]);
+    assert.equal((await loadEventDetail({ server, guard: GUARD, locator })).status, "found");
+  });
+
+  test("a retention boundary at the locator ledger is not pruning", async () => {
+    const detail = await loadEventDetail({
+      server: scriptedServer([{ events: [], latestLedger: 900, oldestLedger: 51 }]).server,
+      guard: GUARD,
+      locator,
+    });
+    assert.equal(detail.status === "unavailable" ? detail.reason : null, "not_found");
+  });
+
+  test("an upper-case chain hash still matches the lower-case locator", async () => {
+    const { server } = scriptedServer([
+      { events: [{ ledger: 51, hash: hashAt(51).toUpperCase() }], latestLedger: 60 },
+    ]);
+    assert.equal((await loadEventDetail({ server, guard: GUARD, locator })).status, "found");
+  });
+
+  test("a non-Error failure is reported with its own text", async () => {
+    const server = {
+      getLatestLedger: async () => ({ sequence: 100 }),
+      getEvents: async () => {
+        throw "plain failure";
+      },
+    } as unknown as rpc.Server;
+    const detail = await loadEventDetail({ server, guard: GUARD, locator });
+    assert.equal(detail.status === "unavailable" ? detail.reason : null, "read_failed");
+    assert.equal(detail.status === "unavailable" ? detail.detail : null, "plain failure");
+  });
+
+  test("custom limit and maxPages bound the lookup", async () => {
+    const full = {
+      events: Array.from({ length: 2 }, (_, index) => ({ ledger: 100 + index })),
+      latestLedger: 900,
+      oldestLedger: 10,
+    };
+    const { server, requests } = scriptedServer([full]);
+    const detail = await loadEventDetail({
+      server,
+      guard: GUARD,
+      locator,
+      limit: 2,
+      maxPages: 1,
+    });
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0]?.limit, 2);
+    assert.equal(detail.status === "unavailable" ? detail.reason : null, "not_found");
+    assert.match(detail.status === "unavailable" ? (detail.detail ?? "") : "", /1 pages/);
+  });
+
+  test("the default page limit is the documented one", () => {
+    assert.equal(EVENT_DETAIL_PAGE_LIMIT, 200);
   });
 });

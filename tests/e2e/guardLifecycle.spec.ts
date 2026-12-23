@@ -220,7 +220,9 @@ test.describe("guard lifecycle: deploy → configure → freeze → unfreeze", (
     // acknowledgement, and refuse to sign until it is given.
     const dialog = page.getByRole("dialog");
     await expect(dialog).toBeVisible();
-    await expect(dialog).toContainText("Confirm the freeze");
+    await expect(dialog).toContainText("Review and sign the freeze");
+    await expect(dialog).toContainText("Signing alone does not freeze the account");
+    await expect(dialog).toContainText("included on chain");
     const signFreeze = dialog.getByRole("button", { name: "Sign freeze" });
     await expect(signFreeze).toBeDisabled();
     await dialog.locator("#ack-freeze").check();

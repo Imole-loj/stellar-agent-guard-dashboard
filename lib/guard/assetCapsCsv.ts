@@ -207,6 +207,19 @@ export function previewAssetCapImport(
   const duplicateAssets: AssetCapDuplicateAsset[] = [];
   const mergedRows = current.map((row) => ({ ...row }));
   const changes: Record<string, AssetCapChange> = {};
+  // Index maps turn the per-row find/findIndex scans into O(1) lookups (#771).
+  // The accepted map stores the first accepted row for an address, matching the
+  // duplicate detection's "first accepted" rule; the merged map keeps the first
+  // index for an address, matching findIndex on the draft.
+  const acceptedFirstRow = new Map<string, number>();
+  const mergedIndexByAddress = new Map<string, number>();
+  for (let index = 0; index < mergedRows.length; index += 1) {
+    const address = mergedRows[index]!.assetContractAddress;
+    if (!mergedIndexByAddress.has(address)) mergedIndexByAddress.set(address, index);
+  }
+  let addedCount = 0;
+  let updatedCount = 0;
+  let unchangedCount = 0;
 
   for (const sourceRow of rows) {
     const errors: string[] = [];
@@ -231,17 +244,15 @@ export function previewAssetCapImport(
       // Only a fully valid row claims its address, so a later valid row may
       // still define an asset whose first mention was rejected.
       if (errors.length === 0) {
-        const first = accepted.find(
-          (entry) => entry.row.assetContractAddress === assetContractAddress,
-        );
-        if (first) {
+        const firstRow = acceptedFirstRow.get(assetContractAddress);
+        if (firstRow !== undefined) {
           duplicateAssets.push({
             rowNumber: sourceRow.rowNumber,
             assetContractAddress,
-            firstRowNumber: first.rowNumber,
+            firstRowNumber: firstRow,
           });
           errors.push(
-            `${label}: duplicate asset contract address (first accepted on row ${first.rowNumber})`,
+            `${label}: duplicate asset contract address (first accepted on row ${firstRow})`,
           );
         } else {
           parsedRow = { assetContractAddress, maxCapStroops, symbol };
@@ -254,12 +265,14 @@ export function previewAssetCapImport(
       continue;
     }
 
-    const existingIndex = mergedRows.findIndex(
-      (candidate) => candidate.assetContractAddress === parsedRow.assetContractAddress,
-    );
-    if (existingIndex < 0) {
+    const address = parsedRow.assetContractAddress;
+    acceptedFirstRow.set(address, sourceRow.rowNumber);
+    const existingIndex = mergedIndexByAddress.get(address);
+    if (existingIndex === undefined) {
+      mergedIndexByAddress.set(address, mergedRows.length);
       mergedRows.push(parsedRow);
-      changes[parsedRow.assetContractAddress] = "added";
+      changes[address] = "added";
+      addedCount += 1;
       accepted.push({
         rowNumber: sourceRow.rowNumber,
         row: parsedRow,
@@ -271,7 +284,12 @@ export function previewAssetCapImport(
 
     const before = mergedRows[existingIndex]!;
     const change: AssetCapPreviewChange = sameOverride(before, parsedRow) ? "unchanged" : "updated";
-    if (change === "updated") changes[parsedRow.assetContractAddress] = "updated";
+    if (change === "updated") {
+      changes[address] = "updated";
+      updatedCount += 1;
+    } else {
+      unchangedCount += 1;
+    }
     mergedRows[existingIndex] = parsedRow;
     accepted.push({
       rowNumber: sourceRow.rowNumber,
@@ -293,9 +311,9 @@ export function previewAssetCapImport(
       totals: {
         accepted: accepted.length,
         rejected: rejected.length,
-        added: accepted.filter((entry) => entry.change === "added").length,
-        updated: accepted.filter((entry) => entry.change === "updated").length,
-        unchanged: accepted.filter((entry) => entry.change === "unchanged").length,
+        added: addedCount,
+        updated: updatedCount,
+        unchanged: unchangedCount,
         duplicates: duplicateAssets.length,
       },
     },
@@ -331,16 +349,23 @@ export function mergeAssetCapOverrides(
 ): AssetCapImport {
   const rows = [...current];
   const changes: Record<string, AssetCapChange> = {};
+  // Index once and compare fields directly instead of scanning + stringifying
+  // per imported row (#771). Field comparison is also independent of object key order.
+  const indexByAddress = new Map<string, number>();
+  for (let index = 0; index < rows.length; index += 1) {
+    const address = rows[index]!.assetContractAddress;
+    if (!indexByAddress.has(address)) indexByAddress.set(address, index);
+  }
   for (const row of imported) {
-    const existingIndex = rows.findIndex(
-      (candidate) => candidate.assetContractAddress === row.assetContractAddress,
-    );
-    if (existingIndex < 0) {
+    const existingIndex = indexByAddress.get(row.assetContractAddress);
+    if (existingIndex === undefined) {
+      indexByAddress.set(row.assetContractAddress, rows.length);
       rows.push(row);
       changes[row.assetContractAddress] = "added";
     } else {
-      if (JSON.stringify(rows[existingIndex]) !== JSON.stringify(row))
+      if (!sameOverride(rows[existingIndex]!, row)) {
         changes[row.assetContractAddress] = "updated";
+      }
       rows[existingIndex] = row;
     }
   }
@@ -398,14 +423,43 @@ function validateRows(records: string[][], source: string): AssetCapOverride[] {
   });
 }
 
+const ADDRESS_VALIDITY_CACHE_LIMIT = 1024;
+let addressValidityCache = new Map<string, boolean>();
+let assetCapsCacheStats = { addressHits: 0, addressMisses: 0 };
+
+/** Reset the address-validity cache and counters. For tests. */
+export function resetAssetCapCachesForTest(): void {
+  addressValidityCache = new Map();
+  assetCapsCacheStats = { addressHits: 0, addressMisses: 0 };
+}
+
+/** Address-validity cache counters. For tests and diagnostics. */
+export function assetCapsCacheStatsForTest(): { addressHits: number; addressMisses: number } {
+  return { ...assetCapsCacheStats };
+}
+
 function isAddress(value: string): boolean {
-  try {
-    if (!value.startsWith("C")) return false;
-    Address.fromString(value);
-    return true;
-  } catch {
-    return false;
+  const cached = addressValidityCache.get(value);
+  if (cached !== undefined) {
+    assetCapsCacheStats.addressHits += 1;
+    return cached;
   }
+  assetCapsCacheStats.addressMisses += 1;
+  let valid = false;
+  try {
+    if (value.startsWith("C")) {
+      Address.fromString(value);
+      valid = true;
+    }
+  } catch {
+    valid = false;
+  }
+  addressValidityCache.set(value, valid);
+  if (addressValidityCache.size > ADDRESS_VALIDITY_CACHE_LIMIT) {
+    const oldest = addressValidityCache.keys().next().value;
+    if (oldest !== undefined) addressValidityCache.delete(oldest);
+  }
+  return valid;
 }
 
 function sameOverride(left: AssetCapOverride, right: AssetCapOverride): boolean {

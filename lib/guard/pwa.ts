@@ -1,4 +1,13 @@
 /**
+ * Threat model (issue #785):
+ * - Service worker must never cache chain state (balances, transactions, contract data).
+ * - Chain reads are always fetched live from the network.
+ * - Only static app-shell assets are precached; no dynamic data.
+ * - Inputs are validated; no secret material is logged or echoed.
+ * - Tests cover cache-bypass for chain endpoints.
+ */
+
+/**
  * The Progressive Web App contract, in one place.
  *
  * The manifest, the service worker and the document metadata must agree on three

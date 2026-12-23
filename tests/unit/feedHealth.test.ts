@@ -12,6 +12,7 @@ import {
   OVERDUE_INTERVALS,
   POLL_OFF,
   POLL_OFF_TEXT,
+  POLL_PHASE_WORDS,
   pollHealth,
   type PollHealthInput,
 } from "../../lib/guard/feedHealth.ts";
@@ -230,5 +231,122 @@ describe("unreadable state", () => {
         `${one.phase} is grammatical when the round is seconds old`,
       );
     }
+  });
+});
+
+describe("invalid inputs yield a typed phase, never a throw (#713)", () => {
+  const badClocks = [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY];
+
+  test("an unusable clock cannot vouch for a success, so the feed reads overdue", () => {
+    for (const nowMs of badClocks) {
+      const idle = health({ nowMs });
+      assert.equal(idle.phase, "overdue", `nowMs=${nowMs}`);
+      assert.equal(idle.tone, "warn");
+      assert.match(idle.text, /^No poll has landed for an unknown time, and none is in flight/);
+      assert.match(
+        health({ nowMs, polling: true }).text,
+        /unknown time; one is currently in flight/,
+      );
+    }
+  });
+
+  test("an unusable clock still reports a failure, without inventing its age", () => {
+    for (const nowMs of badClocks) {
+      const failed = health({ nowMs, lastFailureAt: iso(-1_000), error: "boom" });
+      assert.equal(failed.phase, "failing", `nowMs=${nowMs}`);
+      assert.match(failed.text, /^The last poll failed at an unknown time\./);
+    }
+  });
+
+  test("an unusable clock changes nothing for phases that carry no age", () => {
+    assert.equal(health({ nowMs: Number.NaN, watching: false }).phase, "off");
+    assert.equal(health({ nowMs: Number.NaN, lastSuccessAt: null }).phase, "pending");
+  });
+
+  test("an empty or malformed failure stamp is no failure", () => {
+    assert.equal(health({ lastFailureAt: "" }).phase, "healthy");
+    assert.equal(health({ lastFailureAt: "not-a-time" }).phase, "healthy");
+    assert.equal(health({ lastSuccessAt: "" }).phase, "pending");
+  });
+
+  test("a readable failure outranks an unreadable success", () => {
+    const failed = health({ lastSuccessAt: "not-a-time", lastFailureAt: iso(-1_000) });
+    assert.equal(failed.phase, "failing");
+    assert.equal(failed.lastSuccessAt, "not-a-time", "stamps are passed through verbatim");
+  });
+});
+
+describe("boundary values (#713)", () => {
+  test("a failure with no success before it is failing, not pending", () => {
+    const failed = health({ lastSuccessAt: null, lastFailureAt: iso(-60_000) });
+    assert.equal(failed.phase, "failing");
+    assert.match(failed.text, /failed 1m ago\./);
+  });
+
+  test("one millisecond decides which of two rounds is the latest", () => {
+    assert.equal(
+      health({ lastSuccessAt: iso(-4_999), lastFailureAt: iso(-5_000) }).phase,
+      "healthy",
+    );
+    assert.equal(
+      health({ lastSuccessAt: iso(-5_000), lastFailureAt: iso(-4_999) }).phase,
+      "failing",
+    );
+  });
+
+  test("a stale failure stays failing rather than decaying to overdue", () => {
+    const old = health({ lastSuccessAt: iso(-7_200_000), lastFailureAt: iso(-3_600_000) });
+    assert.equal(old.phase, "failing");
+    assert.match(old.text, /failed 1h ago/);
+  });
+
+  test("a success stamped ahead of the clock is healthy and reads as just now", () => {
+    const skewed = health({ lastSuccessAt: iso(60_000) });
+    assert.equal(skewed.phase, "healthy");
+    assert.match(skewed.text, /^Last successful poll just now;/);
+  });
+
+  test("a zero-width window accepts only a success at this very instant", () => {
+    assert.equal(health({ lastSuccessAt: iso(0), overdueAfterMs: 0 }).phase, "healthy");
+    assert.equal(health({ lastSuccessAt: iso(-1), overdueAfterMs: 0 }).phase, "overdue");
+  });
+
+  test("a negative interval is floored like a zero one", () => {
+    assert.equal(health({ intervalMs: -5_000 }).overdueAfterMs, OVERDUE_INTERVALS);
+  });
+
+  test("the healthy sentence counts one event, and treats a negative count as none", () => {
+    assert.match(health({ eventsInLastRound: 1 }).text, /; 1 event\(s\) in that round\.$/);
+    assert.match(health({ eventsInLastRound: -1 }).text, /returned no events/);
+  });
+});
+
+describe("the module's contract (#713)", () => {
+  test("every phase has its own pill word", () => {
+    assert.deepEqual(Object.keys(POLL_PHASE_WORDS).sort(), [
+      "failing",
+      "healthy",
+      "off",
+      "overdue",
+      "pending",
+    ]);
+    const words = Object.values(POLL_PHASE_WORDS);
+    assert.equal(new Set(words).size, words.length, "no two phases share a word");
+    assert.ok(words.every((word) => word.trim() !== ""));
+  });
+
+  test("the evaluator is pure: same input, same output, input untouched", () => {
+    const input: PollHealthInput = Object.freeze({
+      watching: true,
+      polling: false,
+      lastSuccessAt: iso(-1_000),
+      lastAttemptAt: iso(-1_000),
+      lastFailureAt: null,
+      error: null,
+      eventsInLastRound: 0,
+      nowMs: NOW,
+      intervalMs: INTERVAL,
+    });
+    assert.deepEqual(pollHealth(input), pollHealth(input));
   });
 });

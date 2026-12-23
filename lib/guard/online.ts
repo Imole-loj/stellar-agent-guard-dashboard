@@ -36,12 +36,21 @@ if (typeof window !== "undefined") {
   window.addEventListener("offline", () => setOnline(false));
 }
 
-/** The current connectivity, as a stable primitive for `useSyncExternalStore`. */
+/**
+ * Returns the current connectivity state as a stable primitive for `useSyncExternalStore`.
+ *
+ * @returns `true` when the browser reports network connectivity, `false` when offline.
+ */
 export function onlineSnapshot(): boolean {
   return online;
 }
 
-/** Subscribe to connectivity changes. Returns the unsubscribe function. */
+/**
+ * Subscribe to browser connectivity changes.
+ *
+ * @param listener - Callback invoked whenever the online status transitions.
+ * @returns Unsubscribe function that removes `listener` from active subscribers.
+ */
 export function subscribeOnline(listener: () => void): () => void {
   listeners.add(listener);
   return () => {
@@ -49,14 +58,21 @@ export function subscribeOnline(listener: () => void): () => void {
   };
 }
 
-/** Test seam: drive connectivity without a browser's events. */
+/**
+ * Test seam: drive connectivity without a browser's events.
+ *
+ * @param value - Connectivity state to set for subsequent snapshots.
+ */
 export function setOnlineForTest(value: boolean): void {
   setOnline(value);
 }
 
 /**
- * Live connectivity. The server snapshot is `true` because no connector exists
- * during SSR; the first client render reads the real value.
+ * Subscribe to live browser connectivity.
+ * The server snapshot is `true` because no connector exists during SSR;
+ * the first client render reads the real value.
+ *
+ * @returns Current connectivity boolean (`true` when online).
  */
 export function useOnlineStatus(): boolean {
   return useSyncExternalStore(subscribeOnline, onlineSnapshot, () => true);
@@ -85,32 +101,78 @@ export interface OfflineView {
 }
 
 /**
- * The one decision about what an offline (or read-blocked) console may do.
+ * Return the sanitized origin label that offline detection is allowed to display.
+ *
+ * Connectivity is detected from the browser's own online signal, not by
+ * probing an RPC URL. When an endpoint is mentioned alongside an offline state
+ * it is reduced to its scheme, host and port: path segments, query strings,
+ * fragments and embedded credentials never leave this function. Anything that
+ * is not a parseable http(s) URL becomes the generic label, so malformed input
+ * cannot be reflected back into the UI or a log line.
+ *
+ * @param endpoint - Raw endpoint URL string.
+ * @returns Origin string (`scheme://host[:port]`) for valid `http(s)` URLs, or `"the configured endpoint"`.
+ */
+export function safeOfflineEndpoint(endpoint: string): string {
+  if (typeof endpoint !== "string" || endpoint.length === 0 || endpoint.length > 2048) {
+    return "the configured endpoint";
+  }
+  try {
+    const parsed = new URL(endpoint);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return "the configured endpoint";
+    }
+    return parsed.origin;
+  } catch {
+    return "the configured endpoint";
+  }
+}
+
+function formatEndpointNote(endpoint: string | undefined): string {
+  if (endpoint === undefined) return "";
+  return ` Offline detection is passive (browser connectivity only) and does not probe ${safeOfflineEndpoint(endpoint)}.`;
+}
+
+function blockedOfflineView(title: string, detail: string): OfflineView {
+  return { visible: true, writesDisabled: true, title, detail };
+}
+
+/**
+ * Evaluate what an offline or read-blocked console may display and allow.
  *
  * Kept out of the components so the three states — online and readable, offline
  * with a cached shell, online but the required live read failed — are testable
  * without a browser.
+ *
+ * @param input - Connectivity, live-read status, and optional endpoint label.
+ * @param input.online - Whether the browser currently reports network connectivity.
+ * @param input.liveReadFailed - Whether the preflight live read failed.
+ * @param input.endpoint - Optional RPC endpoint; only its sanitized origin is ever shown.
+ * @returns Structured view model indicating notice visibility, copy, and write lock state.
  */
-export function evaluateOffline(input: { online: boolean; liveReadFailed: boolean }): OfflineView {
+export function evaluateOffline(input: {
+  online: boolean;
+  liveReadFailed: boolean;
+  /** Optional RPC endpoint; only its sanitized origin is ever shown. */
+  endpoint?: string;
+}): OfflineView {
   if (input.online && !input.liveReadFailed) {
     return { visible: false, writesDisabled: false, title: "", detail: "" };
   }
 
+  const endpointNote = formatEndpointNote(input.endpoint);
+
   if (!input.online) {
-    return {
-      visible: true,
-      writesDisabled: true,
-      title: OFFLINE_SHELL_TITLE,
-      detail:
-        "There is no network connection, so any values on screen are from the last successful live read — not current chain state — and the interface itself may be the cached shell. Nothing can be prepared or submitted until a live read succeeds.",
-    };
+    return blockedOfflineView(
+      OFFLINE_SHELL_TITLE,
+      "There is no network connection, so any values on screen are from the last successful live read — not current chain state — and the interface itself may be the cached shell. Nothing can be prepared or submitted until a live read succeeds." +
+        endpointNote,
+    );
   }
 
-  return {
-    visible: true,
-    writesDisabled: true,
-    title: WRITES_UNAVAILABLE_TITLE,
-    detail:
-      "The live read a write must preflight failed, so the console will not submit blind. Retry the read; write actions re-enable as soon as it succeeds.",
-  };
+  return blockedOfflineView(
+    WRITES_UNAVAILABLE_TITLE,
+    "The live read a write must preflight failed, so the console will not submit blind. Retry the read; write actions re-enable as soon as it succeeds." +
+      endpointNote,
+  );
 }

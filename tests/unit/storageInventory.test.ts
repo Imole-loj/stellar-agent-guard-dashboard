@@ -7,6 +7,10 @@ import { DENSITY_STORAGE_KEY } from "../../lib/guard/densityStore.ts";
 import { FLEET_VIEW_STORAGE_KEY } from "../../lib/guard/fleetTableState.ts";
 import { SCOPED_STORAGE_BASES, SCOPED_STORAGE_PREFIX } from "../../lib/guard/guardScoped.ts";
 import { INSTANCE_STORAGE_PREFIX, LEGACY_INSTANCE_STORAGE_KEY } from "../../lib/guard/instance.ts";
+import {
+  NETWORK_ACTIVE_SELECTION_KEY,
+  NETWORK_SETTINGS_PREFIX,
+} from "../../lib/guard/networkSettings.ts";
 import { LAYOUT_STORAGE_KEY, NAMED_LAYOUTS_STORAGE_KEY } from "../../lib/guard/layoutStore.ts";
 import { PRIVACY_MASK_STORAGE_KEY } from "../../lib/guard/privacyStore.ts";
 import {
@@ -24,6 +28,8 @@ import { WEBHOOK_SETTINGS_STORAGE_KEY } from "../../lib/guard/webhookDispatcher.
 test("the privacy inventory covers every persisted helper key", () => {
   const displayedKeys = new Set(STORAGE_INVENTORY.map((entry) => entry.key));
   const expectedKeys = [
+    `${NETWORK_SETTINGS_PREFIX}.endpoint.{network}`,
+    NETWORK_ACTIVE_SELECTION_KEY,
     `${INSTANCE_STORAGE_PREFIX}.{network}`,
     LEGACY_INSTANCE_STORAGE_KEY,
     ADDRESS_BOOK_STORAGE_KEY,

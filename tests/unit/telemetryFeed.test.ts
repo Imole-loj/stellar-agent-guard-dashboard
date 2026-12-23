@@ -8,8 +8,13 @@ import { withIdentity } from "../mocks/eventFixtures.ts";
 import { TelemetryFeed } from "../../components/TelemetryFeed.tsx";
 import { GuardContext, GuardEventsContext } from "../../components/GuardProvider.tsx";
 import { POLL_OFF, pollHealth } from "../../lib/guard/feedHealth.ts";
-import { clearAnnouncements, pendingAnnouncements } from "../../lib/guard/useAnnounce.ts";
-import { EVENT_NOTE_MAX_LENGTH, eventMarks } from "../../lib/guard/eventMarks.ts";
+import { NETWORK } from "../../lib/guard/network.ts";
+import { scopedStorageKey } from "../../lib/guard/guardScoped.ts";
+import {
+  BOOKMARKS_STORAGE_BASE,
+  rowAnchorId,
+  type BookmarkRecord,
+} from "../../lib/guard/investigations.ts";
 
 installDom();
 
@@ -51,7 +56,7 @@ function healthOf(overrides: Record<string, unknown> = {}) {
   });
 }
 
-function event(contractId: string, ledger: number | null, blocked: boolean): GuardEvent {
+function event(contractId: string, ledger: number | null, blocked: boolean, tag = ""): GuardEvent {
   return withIdentity({
     kind: "auth_checked",
     topic: GUARD_EVENT_TOPICS.authChecked,
@@ -59,7 +64,7 @@ function event(contractId: string, ledger: number | null, blocked: boolean): Gua
     contractId,
     ledger,
     ledgerClosedAt: new Date().toISOString(),
-    transactionHash: blocked ? null : `tx-${contractId.slice(0, 4)}`,
+    transactionHash: blocked ? null : `tx-${contractId.slice(0, 4)}${tag}`,
     decision: {
       result: blocked ? "blocked" : "allowed",
       reason: blocked ? "per_tx_cap_exceeded" : null,
@@ -95,6 +100,9 @@ function feedState(overrides: Record<string, unknown> = {}) {
     health: POLL_OFF,
     /** #308: the panel maps this, so a fixture without it renders nothing. */
     gaps: [],
+    /** #488: same for the per-guard failure list and the refresh control. */
+    failures: [],
+    refresh: async () => null,
     ...overrides,
   };
 }
@@ -476,8 +484,19 @@ describe("the export is previewed before it is downloaded (issue #309)", () => {
       assert.match(text, /Time range: Live tail — no time bound/);
       assert.match(text, /2 of 2 event\(s\) in scope/);
       assert.match(text, /Diagnostics: included \(1 row\(s\)\)/);
-      assert.match(text, /Fields: schema_version,[\s\S]*transaction_hash/);
-      assert.match(text, /Not exported: data/, "the payload field is named as omitted");
+      // Issue #490: one field list per format, not one list for four buttons.
+      // CSV and JSON share their columns; NDJSON and the audit log have their
+      // own, and each line says which field carries the row's origin.
+      const fieldLines = Array.from(notice.querySelectorAll("li"))
+        .map((item) => item.textContent ?? "")
+        .filter((line) => line.startsWith("Fields ("));
+      assert.deepEqual(
+        fieldLines.map((line) => line.slice(0, line.indexOf(":"))),
+        ["Fields (csv, json)", "Fields (ndjson)", "Fields (audit log)"],
+      );
+      assert.match(fieldLines.join("\n"), /schema_version,[\s\S]*transaction_hash/);
+      assert.match(text, /Not exported by CSV or JSON: data/);
+      assert.match(text, /NDJSON and audit log carry it/, "and which formats do hold the payload");
     } finally {
       await rendered.unmount();
     }
@@ -636,351 +655,668 @@ test("each affected guard gets its own notice, and a feed with none shows none",
   }
 });
 
+// ── Manual refresh and per-guard failures (#488) ───────────────────────────
+
+/**
+ * The refresh control, found by its test id rather than its label: the label is
+ * state-dependent ("Polling…" while a round is in flight), and a test that
+ * located it by text would silently stop finding the very state it means to pin.
+ */
+function refreshButton(container: HTMLElement): HTMLButtonElement | null {
+  return container.querySelector<HTMLButtonElement>("[data-testid=feed-refresh]");
+}
+
+const FAILURE_BLOCK = (): HTMLElement | null =>
+  document.querySelector("[data-testid=feed-guard-failures]");
+
+test("a watching feed offers a refresh that asks for the window again", async () => {
+  let pressed = 0;
+  const rendered = await renderFeed(
+    {},
+    {
+      refresh: async () => {
+        pressed += 1;
+        return { coalesced: false, rounds: 1, events: 2, failedGuards: 0 };
+      },
+    },
+  );
+  try {
+    const button = refreshButton(rendered.container);
+    assert.ok(button, "the panel exposes the refresh control while watching");
+    assert.equal(button.textContent?.trim(), "Refresh now", "between rounds it says refresh");
+    assert.equal(button.disabled, false, "and it is usable between rounds");
+    await act(async () => {
+      button.click();
+    });
+    assert.equal(pressed, 1, "one press is one request for a round");
+    // The two controls mean different things and stay separate: refresh re-reads
+    // the window, `Clear buffer` empties the table and keeps the cursor.
+    assert.ok(buttonByText(rendered.container, "Clear buffer"), "the buffer control is its own");
+  } finally {
+    await rendered.unmount();
+  }
+});
+
+test("a refresh is not offered while a round is in flight, and says what it is waiting on", async () => {
+  let pressed = 0;
+  const rendered = await renderFeed(
+    {},
+    {
+      health: healthOf({ polling: true }),
+      refresh: async () => {
+        pressed += 1;
+        return { coalesced: true, rounds: 0, events: 0, failedGuards: 0 };
+      },
+    },
+  );
+  try {
+    const button = refreshButton(rendered.container);
+    assert.ok(button, "the control is still shown, so its state is readable");
+    assert.equal(button.disabled, true, "but it cannot start a second overlapping round");
+    assert.equal(button.textContent?.trim(), "Polling…");
+    await act(async () => {
+      button.click();
+    });
+    assert.equal(pressed, 0, "a disabled control pressed anyway polls nothing");
+  } finally {
+    await rendered.unmount();
+  }
+});
+
+test("there is nothing to refresh when the tail is stopped or a range is on screen", async () => {
+  const stopped = await renderFeed({}, { watching: false });
+  try {
+    assert.equal(
+      refreshButton(stopped.container),
+      null,
+      "a stopped tail has no live cursor to re-read",
+    );
+  } finally {
+    await stopped.unmount();
+  }
+});
+
+test("every guard whose poll failed is named, alongside how many answered", async () => {
+  const rendered = await renderFeed(
+    {},
+    {
+      guards: [
+        { guard: GUARD_A, label: "Guard A" },
+        { guard: GUARD_B, label: "Guard B" },
+      ],
+      failures: [{ guard: GUARD_A, label: "Guard A", error: "getEvents timed out" }],
+    },
+  );
+  try {
+    const block = FAILURE_BLOCK();
+    assert.ok(block, "a partial failure has its own block");
+    assert.equal(block.getAttribute("role"), "alert", "a failed poll interrupts");
+    const text = block.textContent ?? "";
+    assert.match(text, /The event feed could not poll Guard A/);
+    assert.match(text, /getEvents timed out/);
+    assert.match(
+      text,
+      /1 of 2 tailed guards answered/,
+      "and it says the others still answered, which is not a dead endpoint",
+    );
+    assert.equal(
+      block.querySelectorAll(".tiny").length,
+      2,
+      "one line per failure plus the count, with no invented third line",
+    );
+  } finally {
+    await rendered.unmount();
+  }
+});
+
+test("all guards failing is said differently from one guard failing", async () => {
+  const rendered = await renderFeed(
+    {},
+    {
+      failures: [
+        { guard: GUARD_A, label: "Guard A", error: "timed out" },
+        { guard: GUARD_B, label: "Guard B", error: "429" },
+      ],
+    },
+  );
+  try {
+    const text = FAILURE_BLOCK()?.textContent ?? "";
+    assert.match(text, /could not poll 2 of its tailed guards/);
+    assert.match(text, /Guard B: 429/, "the second failure is listed, not dropped");
+    assert.match(text, /No tailed guard answered/);
+  } finally {
+    await rendered.unmount();
+  }
+});
+
+test("a round that never reached a guard keeps its own single error, with no failure list", async () => {
+  const rendered = await renderFeed({}, { error: "RPC host is unreachable" });
+  try {
+    assert.match(rendered.container.textContent ?? "", /could not poll/);
+    assert.equal(FAILURE_BLOCK(), null, "no guard failed, so none is named as having failed");
+  } finally {
+    await rendered.unmount();
+  }
+});
+
+// ── The investigation timeline (#489) ─────────────────────────────────────
+
 /*
- * ---------------------------------------------------------------------------
- * Issues #482 and #483 — the operator's bookmark and private note on a row.
- *
- * The store's semantics are unit-tested in `eventMarks.test.ts`; these cases pin
- * what the *screen* does: that the affordance is on the row, that the browser-local
- * wording is visible rather only spoken, that the "Bookmarked only" view narrows the
- * table, and that a refused note keeps its draft where the operator can act on it.
- * ---------------------------------------------------------------------------
+ * A bookmark is the part of the feed an operator keeps when the table stops
+ * being enough: the tail holds a window, and the buffer, the filter, the tailed
+ * set and the guard on screen all change underneath it. So these cases pin what
+ * the panel claims out loud — that the sequence is placed by a time it can name,
+ * that an item reaches the row it came from or says the row is gone, and that
+ * taking a bookmark off takes it off for good.
  */
 
-/** A value-shaped-as-a-secret note, for the one content the console refuses to store. */
-const SECRET_SEED = `S${"A".repeat(55)}`;
-
-function buttonsIn(row: Element): HTMLButtonElement[] {
-  return Array.from(row.querySelectorAll<HTMLButtonElement>("button"));
+function bookmarkKey(guard: string): string {
+  return scopedStorageKey(BOOKMARKS_STORAGE_BASE, NETWORK.name, guard);
 }
 
-function buttonLabeled(container: Element, ...labels: string[]): HTMLButtonElement {
-  const wanted = new Set(labels);
-  const found = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find((button) =>
-    wanted.has(button.textContent?.trim() ?? ""),
-  );
-  assert.ok(found, `a "${labels[0]}" control must be rendered`);
-  return found;
+/** Seed one guard's bucket straight into storage, as an earlier session left it. */
+function seedBookmarks(
+  guard: string,
+  entries: Array<Partial<BookmarkRecord> & { eventId: string }>,
+): void {
+  const records: BookmarkRecord[] = entries.map((entry) => ({
+    network: NETWORK.name,
+    guard,
+    kind: "auth_checked" as const,
+    topic: GUARD_EVENT_TOPICS.authChecked,
+    source: "ledger" as const,
+    contractId: guard,
+    ledger: null,
+    ledgerClosedAt: null,
+    observedAt: null,
+    transactionHash: null,
+    decision: "allowed",
+    reason: null,
+    bookmarkedAt: "2026-10-21T09:00:00.000Z",
+    ...entry,
+  }));
+  window.localStorage.setItem(bookmarkKey(guard), JSON.stringify(records));
 }
 
-async function click(element: Element): Promise<void> {
-  await act(async () => {
-    (element as HTMLButtonElement).click();
-    await sleep(0);
-  });
+function storedBookmarks(guard: string): BookmarkRecord[] {
+  const raw = window.localStorage.getItem(bookmarkKey(guard));
+  return raw === null ? [] : (JSON.parse(raw) as BookmarkRecord[]);
 }
 
-/** Type into a controlled field the way a browser does, so React sees the change. */
-async function typeInto(textarea: HTMLTextAreaElement, value: string): Promise<void> {
-  const setter = Object.getOwnPropertyDescriptor(
-    window.HTMLTextAreaElement.prototype,
-    "value",
-  )?.set;
-  await act(async () => {
-    setter?.call(textarea, value);
-    textarea.dispatchEvent(new window.Event("input", { bubbles: true }));
-    await sleep(0);
-  });
+function clearBookmarks(): void {
+  for (const guard of [GUARD_A, GUARD_B, GUARD_C]) {
+    window.localStorage.removeItem(bookmarkKey(guard));
+  }
 }
 
-function marksPanel(container: HTMLElement): Element | null {
-  return container.querySelector('[data-testid="marks-panel"]');
+function timelineSection(container: HTMLElement): Element | null {
+  return container.querySelector("[data-testid=investigation-timeline]");
 }
 
-function indicators(container: HTMLElement): Element[] {
-  return Array.from(container.querySelectorAll('[data-testid="mark-indicator"]'));
+function timelineItems(container: HTMLElement): Element[] {
+  return Array.from(container.querySelectorAll("[data-testid=timeline-item]"));
 }
 
-function lastSpoken() {
-  return pendingAnnouncements()[pendingAnnouncements().length - 1] ?? null;
+function timelineText(container: HTMLElement): string {
+  return timelineSection(container)?.textContent ?? "";
 }
 
-describe("operator marks on the feed (#482, #483)", () => {
-  beforeEach(async () => {
-    // The store is a singleton over real `window.localStorage`, so a mark saved by
-    // one case would otherwise be on screen in the next.
-    eventMarks.resetForTesting();
-    window.localStorage.clear();
-    clearAnnouncements();
-  });
+function bookmarkOf(row: Element | undefined): HTMLButtonElement | null {
+  return row?.querySelector<HTMLButtonElement>("[data-testid=feed-bookmark]") ?? null;
+}
 
-  test("a bookmark marks one row, says whose it is, and persists by event id", async () => {
+/**
+ * jsdom has no `scrollIntoView`, and the link handler would throw before it
+ * could be observed. Recording which element was asked to scroll is also the
+ * only way to tell the row's own id apart from a decoded fragment.
+ */
+function stubScrollIntoView(): { ids: string[]; restore: () => void } {
+  const ids: string[] = [];
+  const original = Element.prototype.scrollIntoView;
+  Element.prototype.scrollIntoView = function (this: Element): void {
+    ids.push(this.id);
+  };
+  return {
+    ids,
+    restore: () => {
+      if (original === undefined) {
+        delete (Element.prototype as unknown as { scrollIntoView?: unknown }).scrollIntoView;
+      } else {
+        Element.prototype.scrollIntoView = original;
+      }
+    },
+  };
+}
+
+describe("the investigation timeline (issue #489)", () => {
+  beforeEach(clearBookmarks);
+
+  test("a row is bookmarked from the row, and the timeline appears below the table", async () => {
     const rendered = await renderFeed();
     try {
-      const body = rows(rendered.container);
-      assert.equal(body.length, 2);
-      const first = body[0]!;
-      assert.equal(first.getAttribute("data-stream"), "ledger");
-      const bookmark = buttonLabeled(first, "Bookmark");
-      assert.equal(bookmark.getAttribute("aria-pressed"), "false");
-      assert.equal(indicators(rendered.container).length, 0);
-      assert.notOk(marksPanel(rendered.container), "no marks, so no panel to explain them");
-
-      await click(bookmark);
-
-      const row = rows(rendered.container)[0]!;
-      assert.equal(buttonLabeled(row, "Bookmarked").getAttribute("aria-pressed"), "true");
-      assert.equal(
-        buttonLabeled(rows(rendered.container)[1]!, "Bookmark").getAttribute("aria-pressed"),
-        "false",
-        "the sibling row is untouched",
-      );
-
-      // The visible indicator is the point: #483's failure mode is a note being read
-      // back as something the guard or the agent said.
-      const indicator = indicators(rendered.container)[0]!;
-      assert.dom(indicator).containsText("browser-local");
-      assert.dom(indicator).containsText("bookmarked");
-
-      const panel = marksPanel(rendered.container);
-      assert.ok(panel, "a saved mark earns its own explanation");
-      assert.dom(panel).containsText("1 operator mark saved in this browser");
-
-      const spoken = lastSpoken();
-      assert.equal(spoken?.message, "Bookmarked in this browser");
-      assert.equal(spoken?.priority, "polite");
-      const stored = window.localStorage.getItem(eventMarks.storageKeyFor(GUARD_A));
-      assert.ok(stored !== null, "the mark is in this browser's storage");
-      assert.match(stored!, /"bookmarked":true/);
-    } finally {
-      await rendered.unmount();
-    }
-  });
-
-  test("un-marking takes the row, the panel and the wording back", async () => {
-    const rendered = await renderFeed();
-    try {
-      const bookmark = buttonLabeled(rows(rendered.container)[0]!, "Bookmark");
-      await click(bookmark);
-      assert.equal(indicators(rendered.container).length, 1);
-
-      await click(buttonLabeled(rows(rendered.container)[0]!, "Bookmarked"));
-
-      assert.equal(indicators(rendered.container).length, 0);
-      assert.notOk(marksPanel(rendered.container), "the panel goes with the last mark");
-      assert.equal(window.localStorage.getItem(eventMarks.storageKeyFor(GUARD_A)), null);
-      assert.equal(lastSpoken()?.message, "Bookmark removed");
-    } finally {
-      await rendered.unmount();
-    }
-  });
-
-  test("a bookmarked diagnostic says there is no ledger to re-read it from", async () => {
-    const rendered = await renderFeed();
-    try {
-      // Row two is the refusal: `diag:`-hashed identity, no transaction behind it.
-      const refusal = rows(rendered.container)[1]!;
-      assert.equal(refusal.getAttribute("data-stream"), "diagnostic");
-      await click(buttonLabeled(refusal, "Bookmark"));
-
-      assert.equal(
-        lastSpoken()?.message,
-        "Bookmarked in this browser; this row has no ledger to re-read it from",
-      );
-      assert.equal(
-        window.localStorage.getItem(eventMarks.storageKeyFor(GUARD_B)) !== null,
-        true,
-        "the mark is scoped to the guard that emitted the refusal",
-      );
-    } finally {
-      await rendered.unmount();
-    }
-  });
-
-  test("a row the feed cannot identify offers no control and says why", async () => {
-    const unaddressable = { ...event(GUARD_A, 300, false), contractId: null };
-    const rendered = await renderFeed({}, {}, [unaddressable]);
-    try {
-      const row = rows(rendered.container)[0]!;
-      assert.equal(
-        buttonsIn(row).some((button) => /Bookmark|^Note$/.test(button.textContent ?? "")),
-        false,
-      );
-      const notice = row.querySelector('[data-testid="mark-unavailable"]');
-      assert.ok(notice, "the reason is on screen, not only in the announcement queue");
-      assert.dom(notice).containsText("nothing to save a mark against");
-      assert.equal(
-        window.localStorage.getItem(eventMarks.storageKeyFor(GUARD_A)),
-        null,
-        "and no mark was written for a row that cannot be identified",
-      );
-    } finally {
-      await rendered.unmount();
-    }
-  });
-
-  test("a note saves against the row's identity and reads back on the row", async () => {
-    const rendered = await renderFeed();
-    try {
-      const row = rows(rendered.container)[0]!;
-      await click(buttonLabeled(row, "Note"));
-      const textarea = rendered.container.querySelector("textarea");
-      assert.ok(textarea, "the editor opens in the row");
+      assert.equal(timelineSection(rendered.container), null, "nothing is bookmarked yet");
       assert.match(
-        textarea.getAttribute("aria-label") ?? "",
-        /stored in this browser only/,
-        "the field itself says where the text will live",
+        rendered.container.textContent ?? "",
+        /Bookmark a row to keep it/,
+        "the empty state says how to start one",
       );
-      assert.dom(textarea.parentElement!).containsText(`0/${EVENT_NOTE_MAX_LENGTH} characters`);
 
-      const noteText = "correlate with the 12:00 deploy";
-      await typeInto(textarea, noteText);
-      assert
-        .dom(textarea.parentElement!)
-        .containsText(`${noteText.length}/${EVENT_NOTE_MAX_LENGTH} characters`);
-      await click(buttonLabeled(rendered.container, "Save note"));
+      const row = rows(rendered.container)[0];
+      assert.ok(row, "the committed row is on screen");
+      const button = bookmarkOf(row);
+      assert.ok(button, "the row itself carries the bookmark control");
+      assert.equal(button.getAttribute("aria-pressed"), "false");
+      assert.equal(button.textContent?.trim(), "bookmark");
 
-      const marked = rows(rendered.container)[0]!;
-      assert.notOk(marked.querySelector("textarea"), "saving closes the editor");
-      assert.dom(indicators(marked)[0]!).containsText(noteText);
-      assert.equal(lastSpoken()?.message, "Note saved in this browser");
-      assert.equal(buttonLabeled(marked, "Edit note").textContent?.trim(), "Edit note");
+      await act(async () => {
+        button.click();
+      });
+
+      assert.equal(button.getAttribute("aria-pressed"), "true", "the row says it is being held");
+      assert.equal(button.textContent?.trim(), "bookmarked");
+      const section = timelineSection(rendered.container);
+      assert.ok(section, "the timeline appears");
+      assert.equal(section.getAttribute("aria-label"), "Investigation timeline");
+      assert.match(timelineText(rendered.container), /1 bookmarked/);
+      assert.deepEqual(
+        storedBookmarks(GUARD_A).map((record) => record.eventId),
+        [FEED_EVENTS[0]?.id],
+        "the bookmark is written into the guard's own bucket",
+      );
     } finally {
       await rendered.unmount();
     }
   });
 
-  test("a note holding a secret key is refused inline, with the draft kept", async () => {
+  test("pressing the same control again takes the row out of the timeline", async () => {
     const rendered = await renderFeed();
     try {
-      const row = rows(rendered.container)[0]!;
-      await click(buttonLabeled(row, "Note"));
-      const textarea = rendered.container.querySelector("textarea")!;
-      await typeInto(textarea, `key: ${SECRET_SEED}`);
-      await click(buttonLabeled(rendered.container, "Save note"));
+      const button = bookmarkOf(rows(rendered.container)[0]);
+      assert.ok(button);
+      await act(async () => {
+        button.click();
+      });
+      assert.equal(timelineItems(rendered.container).length, 1);
 
-      const error = rendered.container.querySelector('[data-testid="note-error"]');
-      assert.ok(error, "the refusal is stated on the row");
-      assert.equal(error.getAttribute("role"), "alert");
-      assert.dom(error).containsText("secret key");
-      // A boolean rather than `doesNotContainText`: that helper quotes the needle in
-      // its failure message, and the needle here is the key-shaped string.
-      assert.ok(
-        !(error.textContent ?? "").includes(SECRET_SEED),
-        "the refusal names the problem without echoing the text back",
+      await act(async () => {
+        button.click();
+      });
+      assert.equal(timelineSection(rendered.container), null);
+      assert.equal(button.getAttribute("aria-pressed"), "false");
+      assert.deepEqual(storedBookmarks(GUARD_A), [], "the removal is written, not just hidden");
+    } finally {
+      await rendered.unmount();
+    }
+  });
+
+  test("the sequence is placed by time, and every item names the time that placed it", async () => {
+    seedBookmarks(GUARD_A, [
+      {
+        eventId: "ledger:tx-1001:event_auth_checked",
+        ledger: 1001,
+        ledgerClosedAt: "2026-10-21T10:00:00.000Z",
+      },
+    ]);
+    seedBookmarks(GUARD_B, [
+      {
+        eventId: "diag:earlier",
+        source: "diagnostic",
+        observedAt: "2026-10-20T10:00:00.000Z",
+      },
+    ]);
+    seedBookmarks(GUARD_C, [
+      { eventId: "diag:undated", source: "diagnostic", decision: null, bookmarkedAt: "" },
+    ]);
+
+    const rendered = await renderFeed();
+    try {
+      const items = timelineItems(rendered.container);
+      assert.equal(items.length, 3, "bookmarks from guards nobody is watching join the sequence");
+      assert.match(timelineText(rendered.container), /3 bookmarked/);
+      // The diagnostic row observed a day before the committed one closed sorts
+      // first: the sequence is chronological, and the label — not the position —
+      // is what tells the operator which of the two clocks it came from.
+      assert.deepEqual(
+        items.map((item) => item.getAttribute("data-ordering")),
+        ["observed", "ledger", "missing"],
       );
+      const text = items.map((item) => item.textContent ?? "");
+      assert.match(text[0] ?? "", /observed locally/);
+      assert.match(text[1] ?? "", /ledger time/);
+      assert.match(text[2] ?? "", /no ordering data/);
+      assert.match(text[2] ?? "", /no time recorded/, "an undated item is given no fake instant");
+    } finally {
+      await rendered.unmount();
+    }
+  });
+
+  test("a bookmark on another guard's row is filed under that guard, not the one on screen", async () => {
+    const rendered = await renderFeed();
+    try {
+      // The guard on screen is Guard A; this row came from Guard B.
+      const row = rows(rendered.container)[1];
+      assert.ok(row, "the second guard's row is in the merged table");
+      const button = bookmarkOf(row);
+      assert.ok(button);
+      await act(async () => {
+        button.click();
+      });
+
+      const item = timelineItems(rendered.container)[0];
+      const text = item?.textContent ?? "";
+      assert.match(text, /Guard B/, "attributed to the guard that emitted the event");
+      assert.doesNotMatch(
+        text,
+        /Guard A/,
+        "not to the guard the operator happens to be looking at",
+      );
+      assert.equal(item?.getAttribute("data-stream"), "diagnostic");
+      assert.equal(storedBookmarks(GUARD_B).length, 1);
+      assert.deepEqual(
+        storedBookmarks(GUARD_A),
+        [],
+        "nothing is filed under the on-screen guard, so deleting it cannot erase this bookmark",
+      );
+    } finally {
+      await rendered.unmount();
+    }
+  });
+
+  test("an item links to its row, and following the link moves the table to it", async () => {
+    const scroll = stubScrollIntoView();
+    const rendered = await renderFeed();
+    try {
+      const row = rows(rendered.container)[0];
+      assert.ok(row);
+      const button = bookmarkOf(row);
+      assert.ok(button);
+      await act(async () => {
+        button.click();
+      });
+
+      const link = rendered.container.querySelector<HTMLAnchorElement>(
+        "[data-testid=timeline-source-link]",
+      );
+      assert.ok(link, "a row that is on screen is reachable from the timeline");
+      assert.equal(link.getAttribute("href"), `#${row.id}`);
+      assert.match(
+        row.id,
+        /%3A/,
+        "the anchor is percent-encoded, so a fragment decoded by the browser could never match it",
+      );
+
+      await act(async () => {
+        link.click();
+      });
+      assert.deepEqual(scroll.ids, [row.id], "the click resolved the id itself");
+      assert.equal(document.activeElement, row, "and the reader lands on the row, not near it");
+    } finally {
+      await rendered.unmount();
+      scroll.restore();
+    }
+  });
+
+  test("a bookmark outlives the row it came from instead of vanishing with the view", async () => {
+    const rendered = await renderFeed();
+    try {
+      const button = bookmarkOf(rows(rendered.container)[0]);
+      assert.ok(button);
+      await act(async () => {
+        button.click();
+      });
+      assert.equal(timelineItems(rendered.container).length, 1);
+
+      const chip = buttonByText(rendered.container, "Guard B");
+      assert.ok(chip, "the feed's own guard filter");
+      await act(async () => {
+        chip.click();
+      });
+
+      assert.equal(rows(rendered.container).length, 1, "the table now shows only Guard B's row");
+      const items = timelineItems(rendered.container);
+      assert.equal(items.length, 1, "the timeline kept the bookmark the table lost");
+      assert.match(items[0]?.textContent ?? "", /its row is not in this table/);
       assert.equal(
-        rendered.container.querySelector("textarea")?.value,
-        `key: ${SECRET_SEED}`,
-        "the editor stays open so the operator can fix the text rather than lose it",
+        rendered.container.querySelector("[data-testid=timeline-source-link]"),
+        null,
+        "and it does not link to a row that is not there",
       );
-      assert.equal(indicators(rendered.container).length, 0);
-      assert.equal(window.localStorage.getItem(eventMarks.storageKeyFor(GUARD_A)), null);
-      assert.equal(lastSpoken()?.priority, "assertive");
-      assert.match(lastSpoken()?.message ?? "", /^Note was not saved: /);
+
+      const remove = items[0]?.querySelector<HTMLButtonElement>("[data-testid=timeline-remove]");
+      assert.ok(remove, "an item you cannot reach is still an item you can take off");
+      await act(async () => {
+        remove.click();
+      });
+      assert.equal(timelineSection(rendered.container), null);
+      assert.deepEqual(storedBookmarks(GUARD_A), [], "the removal reaches the bucket");
     } finally {
       await rendered.unmount();
     }
   });
 
-  test("cancelling a note writes nothing, and an empty save on a bare row stays silent", async () => {
-    const rendered = await renderFeed();
+  test("a bookmark removed from the timeline stays removed after the panel reloads", async () => {
+    // Guard C is saved but not tailed, so its row can never appear in this
+    // table: the timeline is the only place its bookmarks can be managed.
+    seedBookmarks(GUARD_C, [
+      {
+        eventId: "ledger:tx-9999:event_auth_checked",
+        ledger: 9999,
+        ledgerClosedAt: "2026-10-21T10:00:00.000Z",
+      },
+    ]);
+
+    const first = await renderFeed();
     try {
-      const row = rows(rendered.container)[0]!;
-      await click(buttonLabeled(row, "Note"));
-      await typeInto(rendered.container.querySelector("textarea")!, "abandoned thought");
-      await click(buttonLabeled(rendered.container, "Cancel"));
-
-      assert.notOk(rendered.container.querySelector("textarea"), "cancel closes the editor");
-      assert.equal(indicators(rendered.container).length, 0);
-      assert.equal(window.localStorage.getItem(eventMarks.storageKeyFor(GUARD_A)), null);
-
-      // An empty note on a row that holds nothing removes nothing, so the console
-      // says nothing rather than announcing a removal that did not happen.
-      await click(buttonLabeled(rows(rendered.container)[0]!, "Note"));
-      await click(buttonLabeled(rendered.container, "Save note"));
-      assert.deepEqual(pendingAnnouncements(), []);
-      assert.equal(lastSpoken(), null);
+      const remove = first.container.querySelector<HTMLButtonElement>(
+        "[data-testid=timeline-remove]",
+      );
+      assert.ok(remove, "the item whose row is gone offers removal");
+      await act(async () => {
+        remove.click();
+      });
+      assert.equal(timelineSection(first.container), null);
     } finally {
-      await rendered.unmount();
+      await first.unmount();
     }
-  });
 
-  test("the bookmarked-only view narrows the table to what the operator saved", async () => {
-    const rendered = await renderFeed();
+    const again = await renderFeed();
     try {
-      await click(buttonLabeled(rows(rendered.container)[0]!, "Bookmark"));
-      const panel = marksPanel(rendered.container);
-      assert.ok(panel);
-      assert.dom(panel).containsText("(1 in view)");
-      const checkbox = panel.querySelector('input[type="checkbox"]') as HTMLInputElement;
-      assert.ok(checkbox);
-
-      await click(checkbox);
-      const shown = rows(rendered.container);
-      assert.equal(shown.length, 1, "only the bookmarked row is in view");
-      assert.equal(shown[0]?.getAttribute("data-stream"), "ledger");
-      assert.equal(checkbox.checked, true);
-      assert.equal(indicators(rendered.container).length, 1);
-
-      // Both rows bookmarked: the view holds both, and the count moved with them.
-      await click(checkbox);
-      await click(buttonLabeled(rows(rendered.container)[1]!, "Bookmark"));
-      await click(checkbox);
-      assert.equal(rows(rendered.container).length, 2);
-      assert.dom(marksPanel(rendered.container)).containsText("2 operator marks saved");
-    } finally {
-      await rendered.unmount();
-    }
-  });
-
-  test("clearing the filters clears the bookmark view too", async () => {
-    const rendered = await renderFeed();
-    try {
-      await click(buttonLabeled(rows(rendered.container)[0]!, "Bookmark"));
-      const checkbox = marksPanel(rendered.container)!.querySelector('input[type="checkbox"]')!;
-      await click(checkbox);
-      assert.equal(rows(rendered.container).length, 1);
-
-      await click(buttonLabeled(rendered.container, "Clear filters"));
-
-      assert.equal(rows(rendered.container).length, 2);
       assert.equal(
-        (
-          marksPanel(rendered.container)!.querySelector(
-            'input[type="checkbox"]',
-          ) as HTMLInputElement
-        ).checked,
-        false,
-        "the bookmark view is a filter, so clearing filters clears it",
-      );
-      assert.equal(
-        indicators(rendered.container).length,
-        1,
-        "clearing the view never deletes the mark",
+        timelineSection(again.container),
+        null,
+        "a fresh read of storage finds the bookmark gone, not waiting to come back",
       );
     } finally {
-      await rendered.unmount();
+      await again.unmount();
     }
   });
+});
 
-  test("a mark adds no live region of its own to the feed", async () => {
-    const rendered = await renderFeed();
-    try {
-      // The chart ships its own keyboard readout, so the claim is about what marking
-      // a row *adds* — a new live region would interrupt the operator mid-sentence
-      // and duplicate what the announcer already says.
-      const liveBefore = Array.from(rendered.container.querySelectorAll("[aria-live]"));
-      await click(buttonLabeled(rows(rendered.container)[0]!, "Bookmark"));
-      const liveAfter = Array.from(rendered.container.querySelectorAll("[aria-live]"));
+// ── Availability guidance (#491) ───────────────────────────────────────────
+//
+// The panel reports absence in four different shapes — a health line, a gap
+// notice, an empty table, an empty filtered view — and all four can be misread
+// as "nothing happened on chain". Each one now carries the link to the document
+// that says what it can and cannot prove, with wording specific to that absence.
+// These tests pin that the link is present where the operator is staring at the
+// missing rows, and that it points at a page this repository actually ships.
 
-      assert.equal(liveAfter.length, liveBefore.length, "marking a row added no live region");
-      // A boolean, not the node: `assert.equal(element, null)` on a failure asks
-      // Node to inspect a jsdom subtree and the report never comes back.
-      assert.ok(
-        liveAfter.every(
-          (region) =>
-            region.closest('[data-testid="marks-panel"], [data-testid="mark-indicator"]') === null,
-        ),
-        "and none of the regions on screen belongs to the mark UI",
-      );
-      assert.equal(
-        pendingAnnouncements().length,
-        1,
-        "the operator's words left through the announce queue, the only channel",
-      );
-    } finally {
-      await rendered.unmount();
-    }
+const AVAILABILITY_DOC =
+  "https://github.com/Stellar-Agent-Guard/stellar-agent-guard-dashboard/blob/main/docs/concepts/historical-event-availability.md";
+
+const availabilityLinks = (root: ParentNode): HTMLAnchorElement[] =>
+  Array.from(root.querySelectorAll<HTMLAnchorElement>("[data-testid=feed-availability-doc]"));
+
+test("the health line links what an empty table can and cannot prove", async () => {
+  const rendered = await renderFeed();
+  try {
+    const line = rendered.container.querySelector('[aria-label="Telemetry poll health"]');
+    assert.ok(line);
+    const link = availabilityLinks(line)[0];
+    assert.ok(link, "the absence the health line describes is explained somewhere");
+    assert.equal(link.getAttribute("href"), AVAILABILITY_DOC);
+    assert.match(link.textContent ?? "", /empty table is not proof of no activity/);
+    assert.match(link.getAttribute("rel") ?? "", /noreferrer/);
+  } finally {
+    await rendered.unmount();
+  }
+});
+
+test("a failing feed says the same thing as a quiet one, so the link is not conditional on health", async () => {
+  const rendered = await renderFeed(
+    {},
+    {
+      health: pollHealth({
+        watching: true,
+        polling: false,
+        lastSuccessAt: isoAt(-120_000),
+        lastAttemptAt: isoAt(-5_000),
+        lastFailureAt: isoAt(-5_000),
+        error: "getEvents failed: connection refused",
+        eventsInLastRound: 0,
+        nowMs: NOW,
+        intervalMs: INTERVAL,
+      }),
+      error: "getEvents failed: connection refused",
+    },
+  );
+  try {
+    const line = rendered.container.querySelector('[aria-label="Telemetry poll health"]');
+    assert.ok(availabilityLinks(line ?? rendered.container).length >= 1);
+  } finally {
+    await rendered.unmount();
+  }
+});
+
+test("each gap notice carries the availability guidance for the range it lost", async () => {
+  const rendered = await renderFeed({
+    feed: feedWith([
+      {
+        guard: GUARD_A,
+        label: "Guard A",
+        lost: [{ reason: "history_pruned", fromLedger: 106, toLedger: 165, detectedAtLedger: 170 }],
+        unsettled: null,
+      },
+      {
+        guard: GUARD_B,
+        label: "Guard B",
+        lost: [],
+        unsettled: {
+          reason: "cursor_regressed",
+          fromLedger: null,
+          toLedger: null,
+          detectedAtLedger: 170,
+        },
+      },
+    ]),
   });
+  try {
+    const notices = GAP_NOTICES();
+    assert.equal(notices.length, 2);
+    for (const notice of notices) {
+      const link = availabilityLinks(notice)[0];
+      assert.ok(link, "a hole in coverage is where the reader needs the limits written down");
+      assert.equal(link.getAttribute("href"), AVAILABILITY_DOC);
+      assert.match(link.textContent ?? "", /How far back this endpoint can go/);
+    }
+    assert.equal(
+      availabilityLinks(notices[0]!).length,
+      1,
+      "one link per notice, not one per lost range",
+    );
+  } finally {
+    await rendered.unmount();
+  }
+});
+
+test("a watched-but-empty table links why nothing appears, and a stopped one does not claim to", async () => {
+  const watched = await renderFeed({}, {}, []);
+  try {
+    const labels = availabilityLinks(watched.container).map((link) => link.textContent ?? "");
+    assert.deepEqual(
+      labels,
+      ["Why an empty table is not proof of no activity ↗", "Why nothing appears here ↗"],
+      "the health line and the empty table each say their own piece",
+    );
+  } finally {
+    await watched.unmount();
+  }
+
+  const stopped = await renderFeed({}, { watching: false }, []);
+  try {
+    const labels = availabilityLinks(stopped.container).map((link) => link.textContent ?? "");
+    assert.deepEqual(
+      labels,
+      ["Why an empty table is not proof of no activity ↗"],
+      "a table nobody is polling needs the operator to start watching, not a lecture about retention",
+    );
+    assert.match(
+      stopped.container.textContent ?? "",
+      /Start watching to tail these guards' events\./,
+    );
+  } finally {
+    await stopped.unmount();
+  }
+});
+
+test("a filtered-out table links what the feed held before the filter was applied", async () => {
+  // The verdict filter is shareable URL state, which the panel reads on mount,
+  // so this is the one filter the component can be started with rather than
+  // driven through. `allowed` against a single blocked row leaves zero rows
+  // over two held events: the filtered-empty branch, not the empty-feed one.
+  window.history.replaceState(null, "", "/?filter=allowed");
+  const blockedOnly = [event(GUARD_A, 100, true)];
+  const rendered = await renderFeed({}, {}, blockedOnly);
+  try {
+    const text = rendered.container.textContent ?? "";
+    assert.match(text, /No events match the current filter/);
+    const link = availabilityLinks(rendered.container).at(-1);
+    assert.ok(link);
+    assert.match(link.textContent ?? "", /What the feed held before the filter was applied/);
+    assert.equal(link.getAttribute("href"), AVAILABILITY_DOC);
+  } finally {
+    await rendered.unmount();
+    window.history.replaceState(null, "", "/");
+  }
+});
+
+// ── High-throughput virtualization (#19) ───────────────────────────────────
+
+test("a high-throughput feed mounts only the visible window while counts and exports use all rows", async () => {
+  const many = Array.from({ length: 120 }, (_, index) =>
+    event(GUARD_A, 100 + index, index % 5 === 0, `-${index}`),
+  );
+  const rendered = await renderFeed({}, {}, many);
+  try {
+    const table = rendered.container.querySelector<HTMLTableElement>("table.events");
+    assert.ok(table, "the feed table renders");
+    assert.equal(table.getAttribute("data-total-rows"), "120");
+    assert.equal(table.getAttribute("data-virtualized"), "true");
+
+    const dataRows = Array.from(
+      rendered.container.querySelectorAll<HTMLTableRowElement>(
+        "table.events tbody tr:not(.virtual-spacer)",
+      ),
+    );
+    const spacers = rendered.container.querySelectorAll("table.events tbody tr.virtual-spacer");
+    assert.ok(dataRows.length > 0, "some rows are mounted");
+    assert.ok(dataRows.length < 120, "not every row is mounted");
+    assert.ok(spacers.length >= 1, "spacers preserve the scroll height");
+    assert.equal(
+      rendered.container.querySelector("table.events tbody")?.getAttribute("data-visible-rows"),
+      String(dataRows.length),
+    );
+
+    const notice = rendered.container.querySelector("[data-testid=feed-virtualized-note]");
+    assert.ok(notice, "the windowing is disclosed to the operator");
+    assert.match(notice.textContent ?? "", /of 120/);
+
+    assert.match(
+      rendered.container.textContent ?? "",
+      /120 of 120 event\(s\) in scope/,
+      "the export preview still counts every matching event, not the mounted slice",
+    );
+  } finally {
+    await rendered.unmount();
+  }
 });

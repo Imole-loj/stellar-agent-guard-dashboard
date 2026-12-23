@@ -15,6 +15,12 @@ import { describeRefresh, refreshSources } from "../lib/guard/refreshStatus.ts";
  */
 const CLOCK_TICK_MS = 5000;
 
+// The server and first hydration paint share the loading slot. Once mounted,
+// an empty source list means no poller is publishing, not an in-flight read.
+const subscribeHydration = () => () => {};
+const clientHydrated = () => true;
+const serverHydrated = () => false;
+
 /**
  * The header strip: what is polling, how often, when it last landed, and whether
  * the operator froze it.
@@ -45,6 +51,7 @@ const CLOCK_TICK_MS = 5000;
  *     same height before the rows arrive as after.
  */
 export function HeaderRefreshStatus() {
+  const hydrated = useSyncExternalStore(subscribeHydration, clientHydrated, serverHydrated);
   const sources = useSyncExternalStore(
     refreshSources.subscribe,
     refreshSources.getSnapshot,
@@ -61,6 +68,16 @@ export function HeaderRefreshStatus() {
 
   return (
     <div className="refresh-strip">
+      {readings.length === 0 && (
+        <span className="refresh-placeholder">
+          {!hydrated && (
+            <span className="skeleton slim" aria-hidden="true" style={{ width: "7ch" }} />
+          )}
+          <span className="tiny muted">
+            {hydrated ? "No active panel polling" : "Loading panel status…"}
+          </span>
+        </span>
+      )}
       {readings.length > 0 && (
         <ul className="refresh-status" aria-label="Panel refresh status">
           {readings.map((reading) => (

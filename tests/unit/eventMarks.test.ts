@@ -38,12 +38,16 @@ import {
   EVENT_MARKS_SCHEMA,
   EVENT_MARKS_VERSION,
   EVENT_NOTE_MAX_LENGTH,
+  MARKS_ARE_BROWSER_LOCAL,
   MARKS_FULL_REJECTED,
   SECRET_NOTE_REJECTED,
   createEventMarksStore,
   eventIdentityOf,
+  findSecretInNote,
   normalizeNote,
   parseGuardMarks,
+  sameMark,
+  type EventMark,
   type EventMarksEventTarget,
   type EventMarksStore,
 } from "../../lib/guard/eventMarks.ts";
@@ -654,5 +658,325 @@ describe("no note can reach an export or a transaction (#483)", () => {
     assert.equal(Object.prototype.hasOwnProperty.call(event, "note"), false);
     assert.equal(Object.prototype.hasOwnProperty.call(event, "bookmarked"), false);
     assert.notEqual(store.markFor(event), null, "the annotation exists, just not on the row");
+  });
+});
+
+describe("identity boundaries", () => {
+  test("a declared id is trimmed and a blank id falls back to the ledger form", () => {
+    assert.deepEqual(eventIdentityOf(committed({ id: "  ledger:tx:topic  " })), {
+      guard: GUARD_A,
+      id: "ledger:tx:topic",
+      anchored: true,
+    });
+    assert.deepEqual(eventIdentityOf(committed({ id: "   ", ledger: 42 })), {
+      guard: GUARD_A,
+      id: `ledger:${"a".repeat(64)}:${GUARD_EVENT_TOPICS.authChecked}`,
+      anchored: true,
+    });
+  });
+
+  test("a committed row without a transaction falls back to its ledger", () => {
+    assert.deepEqual(eventIdentityOf(committed({ id: "", transactionHash: null, ledger: 42 })), {
+      guard: GUARD_A,
+      id: `ledger:42:${GUARD_EVENT_TOPICS.authChecked}`,
+      anchored: true,
+    });
+    assert.equal(eventIdentityOf(committed({ id: "", transactionHash: null, ledger: null })), null);
+  });
+
+  test("the guard bucket is the trimmed contract id", () => {
+    const event = committed({ contractId: `  ${GUARD_A}  ` });
+    assert.deepEqual(eventIdentityOf(event), {
+      guard: GUARD_A,
+      id: event.id,
+      anchored: true,
+    });
+  });
+
+  test("a non-ledger row with a transaction but no id still has no identity", () => {
+    assert.equal(eventIdentityOf(refused({ id: "", transactionHash: "b".repeat(64) })), null);
+  });
+
+  test("wrong-shaped fields yield a typed null rather than throwing", () => {
+    const malformed = {
+      contractId: 7,
+      id: 7,
+      source: "ledger",
+      transactionHash: null,
+      ledger: null,
+    } as unknown as GuardEvent;
+    assert.doesNotThrow(() => eventIdentityOf(malformed));
+    assert.equal(eventIdentityOf(malformed), null);
+  });
+});
+
+describe("note normalization boundaries", () => {
+  test("empty, exactly-at-cap and over-cap notes are bounded", () => {
+    assert.equal(normalizeNote(""), "");
+    const exact = "x".repeat(EVENT_NOTE_MAX_LENGTH);
+    assert.equal(normalizeNote(exact), exact);
+    assert.equal(normalizeNote(`${exact}y`), exact);
+  });
+
+  test("CR, vertical tab, form feed, unit separator and DEL are handled", () => {
+    assert.equal(normalizeNote("a\rb"), "a\nb");
+    assert.equal(normalizeNote("a\r\nb\rc"), "a\nb\nc");
+    assert.equal(normalizeNote("a\x0bb\x0cc\x0ed\x1fe\x7ff"), "abcdef");
+    assert.equal(normalizeNote("a\tb"), "a\tb");
+  });
+});
+
+describe("findSecretInNote", () => {
+  const secret = `S${"A".repeat(55)}`;
+
+  test("finds a bare or embedded secret and returns it verbatim", () => {
+    assert.equal(findSecretInNote(secret), secret);
+    assert.equal(findSecretInNote(`pager ${secret} please`), secret);
+  });
+
+  test("returns null for clean note text and empty input", () => {
+    assert.equal(findSecretInNote(""), null);
+    assert.equal(findSecretInNote(GUARD_A), null);
+    assert.equal(findSecretInNote("Bearer abc123"), null);
+    assert.equal(findSecretInNote("no key here"), null);
+  });
+});
+
+describe("sameMark", () => {
+  const mark = (updatedAt: string): EventMark => ({ bookmarked: true, note: "paging", updatedAt });
+
+  test("nulls compare only with nulls", () => {
+    assert.equal(sameMark(null, null), true);
+    assert.equal(sameMark(null, mark(STAMP)), false);
+    assert.equal(sameMark(mark(STAMP), null), false);
+  });
+
+  test("updatedAt is ignored, but both halves must match", () => {
+    assert.equal(sameMark(mark(STAMP), mark("2030-01-01T00:00:00.000Z")), true);
+    assert.equal(sameMark(mark(STAMP), { ...mark(STAMP), bookmarked: false }), false);
+    assert.equal(sameMark(mark(STAMP), { ...mark(STAMP), note: "other" }), false);
+    assert.equal(sameMark(mark(STAMP), { ...mark(STAMP), note: " paging " }), false);
+  });
+});
+
+describe("parseGuardMarks validation", () => {
+  test("normalises notes, keeps updatedAt and drops empty entries", () => {
+    assert.deepEqual(
+      parseGuardMarks({
+        "ledger:1:x": { bookmarked: true, note: "  a\r\nb  ", updatedAt: STAMP },
+        "ledger:2:x": { bookmarked: false, note: "   ", updatedAt: STAMP },
+        "ledger:3:x": { bookmarked: false, note: "note", updatedAt: STAMP },
+      }),
+      {
+        "ledger:1:x": { bookmarked: true, note: "a\nb", updatedAt: STAMP },
+        "ledger:3:x": { bookmarked: false, note: "note", updatedAt: STAMP },
+      },
+    );
+  });
+
+  test("caps a note read from storage", () => {
+    const note = "z".repeat(EVENT_NOTE_MAX_LENGTH + 10);
+    const parsed = parseGuardMarks({ x: { bookmarked: false, note, updatedAt: STAMP } });
+    assert.equal(parsed.x?.note.length, EVENT_NOTE_MAX_LENGTH);
+  });
+
+  test("drops wrong-shaped entries without throwing", () => {
+    const value = {
+      "": { bookmarked: true, note: "a", updatedAt: STAMP },
+      "  ": { bookmarked: true, note: "a", updatedAt: STAMP },
+      a: null,
+      b: [],
+      c: "text",
+      d: { bookmarked: 1, note: "a", updatedAt: STAMP },
+      e: { bookmarked: true, note: 1, updatedAt: STAMP },
+      f: { bookmarked: true, note: "a", updatedAt: 7 },
+      g: { bookmarked: false, note: "   ", updatedAt: STAMP },
+      h: { bookmarked: true, note: "a" },
+    };
+    assert.doesNotThrow(() => parseGuardMarks(value));
+    assert.deepEqual(parseGuardMarks(value), {});
+  });
+});
+
+describe("constants and provenance wording", () => {
+  test("schema, version, base, limits and notices are stable", () => {
+    assert.equal(EVENT_MARKS_SCHEMA, "stellar-agent-guard/event-marks");
+    assert.equal(EVENT_MARKS_VERSION, 1);
+    assert.equal(EVENT_MARKS_SCOPED_BASE, "eventMarks");
+    assert.equal(EVENT_NOTE_MAX_LENGTH, 500);
+    assert.equal(EVENT_MARKS_LIMIT, 200);
+    assert.match(MARKS_ARE_BROWSER_LOCAL, /browser only/i);
+    assert.match(SECRET_NOTE_REJECTED, /secret key/i);
+    assert.match(MARKS_FULL_REJECTED, /200 marks/);
+  });
+});
+
+describe("applyMark edge cases", () => {
+  test("an empty patch on a fresh event is a silent no-op", () => {
+    const storage = new FakeStorage();
+    const store = storeWith(storage);
+    const outcome = store.applyMark(committed(), {});
+    assert.deepEqual(outcome, { ok: true, mark: null, persisted: true });
+    assert.equal(storage.writes, 0);
+    assert.equal(store.getSnapshot(), 0);
+  });
+
+  test("an explicit clock overrides the store clock", () => {
+    const store = storeWith(new FakeStorage());
+    const at = "2030-01-01T00:00:00.000Z";
+    const outcome = store.applyMark(committed(), { bookmarked: true }, () => at);
+    assert.equal(outcome.ok, true);
+    if (outcome.ok) assert.equal(outcome.mark?.updatedAt, at);
+    assert.equal(store.markFor(committed())?.updatedAt, at);
+  });
+
+  test("unaddressed and secret-key failures are typed results, not throws", () => {
+    const storage = new FakeStorage();
+    const store = storeWith(storage);
+    for (const event of [committed({ contractId: null }), refused({ id: "" })]) {
+      const outcome = store.applyMark(event, { bookmarked: true });
+      assert.equal(outcome.ok, false);
+      if (!outcome.ok) {
+        assert.equal(outcome.error, "unaddressed");
+        assert.equal(typeof outcome.message, "string");
+      }
+    }
+    const secretOutcome = store.applyMark(committed(), { note: `S${"A".repeat(55)}` });
+    assert.equal(secretOutcome.ok, false);
+    if (!secretOutcome.ok) assert.equal(secretOutcome.error, "secret-key");
+    assert.equal(storage.writes, 0);
+  });
+});
+
+describe("storage failure paths", () => {
+  class ThrowingReadStorage implements StorageLike {
+    getItem(): string | null {
+      throw new Error("blocked");
+    }
+    setItem(): void {}
+  }
+
+  class FailingRemoveStorage extends FakeStorage {
+    removeItem(): void {
+      throw new Error("denied");
+    }
+  }
+
+  test("a read failure is reported as unavailable and shows no marks", () => {
+    const store = storeWith(new ThrowingReadStorage());
+    store.observe([GUARD_A]);
+    assert.deepEqual(store.marksOf(GUARD_A), {});
+    assert.equal(store.notice()?.error, "unavailable");
+    assert.match(store.notice()?.message ?? "", /unavailable/i);
+  });
+
+  test("a permission error on write is reported as permission, not thrown", () => {
+    const storage = new FakeStorage();
+    const denied = new Error("denied");
+    denied.name = "SecurityError";
+    storage.throwOnWrite = denied;
+    const store = storeWith(storage);
+    const outcome = store.applyMark(committed(), { bookmarked: true });
+    assert.equal(outcome.ok, true);
+    if (outcome.ok) assert.equal(outcome.persisted, false);
+    assert.equal(store.notice()?.error, "permission");
+  });
+
+  test("a failing remove keeps the mark out of memory and reports the failure", () => {
+    const storage = new FailingRemoveStorage();
+    const store = storeWith(storage);
+    store.applyMark(committed(), { bookmarked: true });
+    const outcome = store.applyMark(committed(), { bookmarked: false, note: "" });
+    assert.equal(outcome.ok, true);
+    if (outcome.ok) assert.equal(outcome.persisted, false);
+    assert.equal(store.markFor(committed()), null);
+    assert.equal(store.notice()?.error, "unknown");
+  });
+
+  test("storage without removeItem records an empty bucket as an empty string", () => {
+    const values = new Map<string, string>();
+    const storage: StorageLike = {
+      getItem: (key) => values.get(key) ?? null,
+      setItem: (key, value) => {
+        values.set(key, value);
+      },
+    };
+    const store = storeWith(storage);
+    const key = store.storageKeyFor(GUARD_A);
+    store.applyMark(committed(), { bookmarked: true });
+    assert.ok(values.get(key));
+    store.applyMark(committed(), { bookmarked: false, note: "" });
+    assert.equal(values.get(key), "");
+    assert.equal(store.notice(), null);
+  });
+});
+
+describe("cache and subscription boundaries", () => {
+  test("markFor and marksOf never read storage", () => {
+    const storage = new FakeStorage();
+    const store = storeWith(storage);
+    assert.equal(store.markFor(committed()), null);
+    assert.deepEqual(store.marksOf(GUARD_A), {});
+    assert.deepEqual(storage.reads, []);
+  });
+
+  test("empty buckets are identity-stable until a guard gets a mark", () => {
+    const store = storeWith(new FakeStorage());
+    assert.equal(store.marksOf(GUARD_A), store.marksOf(GUARD_B));
+    store.applyMark(committed(), { bookmarked: true });
+    assert.notEqual(store.marksOf(GUARD_A), store.marksOf(GUARD_B));
+  });
+
+  test("every subscriber is notified and unsubscribing one leaves the rest", () => {
+    const store = storeWith(new FakeStorage());
+    let first = 0;
+    let second = 0;
+    const unsubscribe = store.subscribe(() => {
+      first += 1;
+    });
+    store.subscribe(() => {
+      second += 1;
+    });
+    store.applyMark(committed(), { bookmarked: true });
+    assert.equal(first, 1);
+    assert.equal(second, 1);
+    unsubscribe();
+    store.applyMark(committed(), { note: "again" });
+    assert.equal(first, 1);
+    assert.equal(second, 2);
+  });
+
+  test("a null storage key clears the cache when no guard is observed", () => {
+    const { target, fire } = fakeTarget();
+    const store = createEventMarksStore({
+      network: NETWORK,
+      storage: new FakeStorage(),
+      now: clock,
+      eventTarget: target,
+    });
+    store.subscribe(() => {});
+    store.applyMark(committed(), { bookmarked: true });
+    assert.equal(store.markFor(committed())?.bookmarked, true);
+    const before = store.getSnapshot();
+    fire(null);
+    assert.equal(store.getSnapshot(), before + 1);
+    assert.equal(store.markFor(committed()), null);
+    assert.deepEqual(store.observedGuards(), []);
+  });
+
+  test("resetForTesting clears cache, notice, observed guards and revision", () => {
+    const storage = new FakeStorage();
+    const store = storeWith(storage);
+    store.observe([GUARD_A]);
+    store.applyMark(committed(), { note: "reset me" });
+    storage.throwOnWrite = quotaError();
+    store.applyMark(committed({ id: "ledger:other:x" }), { bookmarked: true });
+    assert.ok(store.notice());
+    store.resetForTesting();
+    assert.equal(store.getSnapshot(), 0);
+    assert.deepEqual(store.observedGuards(), []);
+    assert.equal(store.notice(), null);
+    assert.equal(store.hasAnyMark(), false);
+    assert.equal(store.markFor(committed()), null);
   });
 });

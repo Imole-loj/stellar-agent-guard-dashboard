@@ -57,6 +57,46 @@ const POLICY_HEAD: Record<PolicyOperation, string> = {
 };
 
 /**
+ * Bounded memo for derived announcement objects (#770).
+ *
+ * Handlers can build the same announcement on repeated renders/retries with the
+ * same inputs; caching the derived object by its arguments avoids re-building
+ * the template and returns one immutable value per input. The LRU is capped so
+ * arbitrary failure reasons cannot grow the cache without bound.
+ */
+const ANNOUNCE_COPY_CACHE_LIMIT = 64;
+const spokenCache = new Map<string, Spoken>();
+let announceCopyCacheHits = 0;
+
+/** Reset the announcement memo and counter. For tests. */
+export function resetAnnounceCopyCacheForTest(): void {
+  spokenCache.clear();
+  announceCopyCacheHits = 0;
+}
+
+/** Announcement memo hit counter. For tests and diagnostics. */
+export function announceCopyCacheHitsForTest(): number {
+  return announceCopyCacheHits;
+}
+
+function memoSpoken(key: string, build: () => Spoken): Spoken {
+  const cached = spokenCache.get(key);
+  if (cached) {
+    announceCopyCacheHits += 1;
+    spokenCache.delete(key);
+    spokenCache.set(key, cached);
+    return cached;
+  }
+  const spoken = Object.freeze(build()) as Spoken;
+  spokenCache.set(key, spoken);
+  if (spokenCache.size > ANNOUNCE_COPY_CACHE_LIMIT) {
+    const oldest = spokenCache.keys().next().value;
+    if (oldest !== undefined) spokenCache.delete(oldest);
+  }
+  return spoken;
+}
+
+/**
  * The freeze landed and `status()` re-read confirms it.
  *
  * Polite, because the operator asked for it and is looking at the result: the
@@ -64,7 +104,9 @@ const POLICY_HEAD: Record<PolicyOperation, string> = {
  * second interruption for the same action would be noise.
  */
 export function freezeConfirmed(action: FreezeAction, guard?: string): Spoken {
-  return withGuard({ message: FREEZE_CONFIRMED[action], priority: "polite" }, guard);
+  return memoSpoken(`freezeConfirmed|${action}|${guard ?? ""}`, () =>
+    withGuard({ message: FREEZE_CONFIRMED[action], priority: "polite" }, guard),
+  );
 }
 
 /**
@@ -76,7 +118,9 @@ export function freezeConfirmed(action: FreezeAction, guard?: string): Spoken {
  * announced without a chain re-read behind it.
  */
 export function freezeSubmitted(guard?: string): Spoken {
-  return withGuard({ message: "Admin freeze activated", priority: "assertive" }, guard);
+  return memoSpoken(`freezeSubmitted|${guard ?? ""}`, () =>
+    withGuard({ message: "Admin freeze activated", priority: "assertive" }, guard),
+  );
 }
 
 /**
@@ -85,22 +129,28 @@ export function freezeSubmitted(guard?: string): Spoken {
  * re-read disagreed with the write.
  */
 export function freezeFailed(action: FreezeAction, reason: string, guard?: string): Spoken {
-  return withGuard(
-    { message: `${ACTION_HEAD[action]} failed: ${reason}`, priority: "assertive" },
-    guard,
+  return memoSpoken(`freezeFailed|${action}|${guard ?? ""}|${reason}`, () =>
+    withGuard(
+      { message: `${ACTION_HEAD[action]} failed: ${reason}`, priority: "assertive" },
+      guard,
+    ),
   );
 }
 
 /** `set_policy` / `revoke_policy` landed. */
 export function policyConfirmed(operation: PolicyOperation, guard?: string): Spoken {
-  return withGuard({ message: POLICY_CONFIRMED[operation], priority: "polite" }, guard);
+  return memoSpoken(`policyConfirmed|${operation}|${guard ?? ""}`, () =>
+    withGuard({ message: POLICY_CONFIRMED[operation], priority: "polite" }, guard),
+  );
 }
 
 /** `set_policy` / `revoke_policy` was refused, rejected, or never completed. */
 export function policyFailed(operation: PolicyOperation, reason: string, guard?: string): Spoken {
-  return withGuard(
-    { message: `${POLICY_HEAD[operation]} failed: ${reason}`, priority: "assertive" },
-    guard,
+  return memoSpoken(`policyFailed|${operation}|${guard ?? ""}|${reason}`, () =>
+    withGuard(
+      { message: `${POLICY_HEAD[operation]} failed: ${reason}`, priority: "assertive" },
+      guard,
+    ),
   );
 }
 
@@ -132,21 +182,78 @@ const MARK_HEAD: Record<MarkKind, string> = {
 
 /** The feed's table was frozen while polling carried on behind it. */
 export function streamPaused(): Spoken {
-  return {
+  return memoSpoken("streamPaused", () => ({
     message: "Stream paused; the table is frozen while polling continues",
     priority: "polite",
-  };
+  }));
 }
 
 /** The queue was applied to the table, in order, with nothing dropped silently. */
 export function streamResumed(added: number): Spoken {
-  return {
+  return memoSpoken(`streamResumed|${added}`, () => ({
     message:
       added === 0
         ? "Stream resumed; no events were queued"
         : `Stream resumed with ${added} queued event${added === 1 ? "" : "s"}`,
     priority: "polite",
-  };
+  }));
+}
+
+/** The operator asked for the current window again, right now (#488). */
+export function feedRefreshed(params: {
+  events: number;
+  failedGuards: number;
+  coalesced: boolean;
+}): Spoken {
+  const key = `feedRefreshed|${params.events}|${params.failedGuards}|${params.coalesced ? 1 : 0}`;
+  return memoSpoken(key, () => {
+    if (params.coalesced) {
+      return {
+        message:
+          "Refresh requested while a poll round was already running; it will be served as soon as that round returns",
+        priority: "polite",
+      };
+    }
+    if (params.failedGuards > 0) {
+      return {
+        message: `Refresh failed for ${params.failedGuards} guard${
+          params.failedGuards === 1 ? "" : "s"
+        }; the reasons are listed in the feed panel`,
+        priority: "assertive",
+      };
+    }
+    return {
+      // "returned", not "new": a round's page is counted before the feed's dedupe
+      // set has had a say, and a refresh that redelivers nothing already on screen
+      // must not be announced as events the operator has not seen.
+      message:
+        params.events === 0
+          ? "Feed refreshed; no events returned"
+          : `Feed refreshed; ${params.events} event${params.events === 1 ? "" : "s"} returned`,
+      priority: "polite",
+    };
+  });
+}
+
+/**
+ * A row was added to, or taken off, the investigation timeline (#489).
+ *
+ * The number is the timeline's total rather than a bare "bookmarked": the point
+ * of pressing the row is to build a sequence, and the count is what tells the
+ * operator the item landed without moving their eyes to the panel below. It is
+ * the total across every saved guard, which is what the list they will read
+ * contains.
+ */
+export function bookmarkToggled(params: { bookmarked: boolean; total: number }): Spoken {
+  return memoSpoken(`bookmarkToggled|${params.bookmarked ? 1 : 0}|${params.total}`, () => {
+    const held = `the investigation timeline holds ${params.total} item${
+      params.total === 1 ? "" : "s"
+    }`;
+    return {
+      message: params.bookmarked ? `Bookmarked; ${held}` : `Bookmark removed; ${held}`,
+      priority: "polite",
+    };
+  });
 }
 
 /**
@@ -163,16 +270,21 @@ export function streamResumed(added: number): Spoken {
  * rather than when they come back and find nothing to open.
  */
 export function markSaved(kind: MarkKind, anchored = true): Spoken {
-  const message = MARK_SAVED[kind];
-  return {
-    message: anchored ? message : `${message}; this row has no ledger to re-read it from`,
-    priority: "polite",
-  };
+  return memoSpoken(`markSaved|${kind}|${anchored ? 1 : 0}`, () => {
+    const message = MARK_SAVED[kind];
+    return {
+      message: anchored ? message : `${message}; this row has no ledger to re-read it from`,
+      priority: "polite",
+    };
+  });
 }
 
 /** The mark, or the last half of it, was deleted. */
 export function markRemoved(kind: MarkKind): Spoken {
-  return { message: `${MARK_HEAD[kind]} removed`, priority: "polite" };
+  return memoSpoken(`markRemoved|${kind}`, () => ({
+    message: `${MARK_HEAD[kind]} removed`,
+    priority: "polite",
+  }));
 }
 
 /**
@@ -183,7 +295,10 @@ export function markRemoved(kind: MarkKind): Spoken {
  * sighted operator reads, and the reason is the part that says what to do next.
  */
 export function markRejected(kind: MarkKind, reason: string): Spoken {
-  return { message: `${MARK_HEAD[kind]} was not saved: ${reason}`, priority: "assertive" };
+  return memoSpoken(`markRejected|${kind}|${reason}`, () => ({
+    message: `${MARK_HEAD[kind]} was not saved: ${reason}`,
+    priority: "assertive",
+  }));
 }
 
 /**
@@ -193,19 +308,22 @@ export function markRejected(kind: MarkKind, reason: string): Spoken {
  * reload, which is a promise the panel must not quietly drop.
  */
 export function markNotStored(kind: MarkKind, reason: string): Spoken {
-  return {
+  return memoSpoken(`markNotStored|${kind}|${reason}`, () => ({
     message: `${MARK_HEAD[kind]} not stored in this browser: ${reason}`,
     priority: "assertive",
-  };
+  }));
 }
 
 /**
  * The operator-facing reason a write did not take effect.
  *
  * Ordered by how much each one explains: what the enforced simulation refused
- * and why, then what the network rejected, then a transaction that was only
- * exported — nothing on chain changed, which is the whole point of saying so —
- * and finally the caller's own fallback, which is used for the cases the result
+ * and why, then what the network rejected, then a broadcast that never answered
+ * — which is reported as the unknown it is rather than as a rejection, because
+ * saying "rejected" could send an operator away to make a second, identical
+ * write (issue #344) — then a transaction that was only exported, nothing on
+ * chain changed, which is the whole point of saying so, and finally the caller's
+ * own fallback, which is used for the cases the result
  * type cannot speak for: a write that was included but whose effect a `status()`
  * re-read contradicted.
  *
@@ -216,6 +334,9 @@ export function markNotStored(kind: MarkKind, reason: string): Spoken {
 export function writeFailureReason(result: InvokeResult, fallback: string): string {
   if (result.kind === "refused") return `refused during ${result.stage}: ${result.detail}`;
   if (result.kind === "failed") return `the network rejected the transaction: ${result.detail}`;
+  if (result.kind === "ambiguous") {
+    return "the network did not answer the broadcast, so it is not known whether it landed";
+  }
   if (result.kind === "exported") {
     return "the transaction was only exported for offline signing, so nothing on chain changed";
   }

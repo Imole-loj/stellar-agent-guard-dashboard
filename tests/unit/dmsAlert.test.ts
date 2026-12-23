@@ -362,3 +362,178 @@ test("a failed policy read removes the countdown numbers without inventing a dea
   assert.equal(alert.totalSecs, null);
   assert.equal(alert.expiresAtMs, null, "no invented deadline");
 });
+
+// ── Edge cases and projection paths (issue #706) ────────────────────────────
+
+test("the chain's heartbeat_expired verdict wins over a positive countdown", () => {
+  // A ledger clock that still shows grace left, but the chain says expired:
+  // the banner follows the chain, and the reconstructed numbers stay visible.
+  const { st, pol } = countdown(50_000, 100_000);
+  const alert = evaluateDmsAlert({ ...st, heartbeat_expired: true }, pol);
+  assert.equal(alert.level, "expired");
+  assert.equal(alert.remainingSecs, 50_000);
+  assert.equal(alert.fractionRemaining, 0.5);
+});
+
+test("a never-beaten agent reports no elapsed time, even with a policy", () => {
+  const alert = evaluateDmsAlert(status({ last_heartbeat: 0n, now: 5_000n }), policy(100_000n));
+  assert.equal(alert.level, "none");
+  assert.equal(alert.elapsedSecs, null);
+  assert.equal(alert.remainingSecs, null);
+  assert.equal(alert.totalSecs, null);
+  assert.equal(alert.expiresAtMs, null);
+});
+
+test("a negative grace is treated as a disabled switch, not a tripped one", () => {
+  const alert = evaluateDmsAlert(status({ now: 1_000_500n }), policy(-1n));
+  assert.equal(alert.level, "none");
+  assert.equal(alert.remainingSecs, null);
+  assert.equal(alert.totalSecs, null);
+  assert.equal(alert.elapsedSecs, 500, "elapsed still comes from the status read alone");
+});
+
+test("a heartbeat stamped ahead of the ledger clock reads as a full window, not an alert", () => {
+  // Clock disagreement between the heartbeat and the read: more than the whole
+  // grace remains, which must not escalate or throw.
+  const alert = evaluateDmsAlert(
+    status({ last_heartbeat: 1_000_100n, now: 1_000_000n }),
+    policy(10_000n),
+  );
+  assert.equal(alert.level, "none");
+  assert.equal(alert.remainingSecs, 10_100);
+  assert.equal(alert.elapsedSecs, -100);
+  assert.ok(alert.fractionRemaining! > 1);
+});
+
+test("a one-second grace window goes straight from quiet to expired", () => {
+  // 1s left of a 1s window is 100% remaining, but under the absolute hour.
+  const full = countdown(1, 1);
+  assert.equal(evaluateDmsAlert(full.st, full.pol).level, "warning");
+  const done = countdown(0, 1);
+  assert.equal(evaluateDmsAlert(done.st, done.pol).level, "expired");
+});
+
+test("evaluateDmsAlert is deterministic and does not mutate its inputs", () => {
+  const { st, pol } = countdown(9_000, 100_000);
+  const stBefore = { ...st };
+  const polBefore = { ...pol };
+  const first = evaluateDmsAlert(st, pol);
+  const second = evaluateDmsAlert(st, pol);
+  assert.deepEqual(first, second);
+  assert.deepEqual(st, stBefore);
+  assert.deepEqual(pol, polBefore);
+});
+
+/** A hand-built reference time, for projection tests that need exact fields. */
+function reference(
+  source: "ledger" | "browser",
+  ageSecs: number | null,
+  authoritative: boolean,
+): Parameters<typeof projectDmsAlert>[1] {
+  return { unixSecs: 1_700_000_000, source, ageSecs, authoritative };
+}
+
+test("a fresh ledger reference advances the countdown by the reading's age", () => {
+  const { st, pol } = countdown(30_000, 100_000);
+  const alert = evaluateDmsAlert(st, pol);
+  const projected = projectDmsAlert(alert, reference("ledger", 60, true));
+  assert.equal(projected.exact, true);
+  assert.equal(projected.source, "ledger");
+  assert.equal(projected.ageSecs, 60);
+  assert.equal(projected.remainingSecs, 29_940);
+  assert.equal(projected.fractionRemaining, 29_940 / 100_000);
+  assert.equal(projected.level, "none");
+});
+
+test("a fresh projection escalates across a threshold the read had not reached", () => {
+  // 25_030s of 100_000 is quiet at read time; 60s later it is under 25%.
+  const { st, pol } = countdown(25_030, 100_000);
+  const alert = evaluateDmsAlert(st, pol);
+  assert.equal(alert.level, "none");
+  assert.equal(projectDmsAlert(alert, reference("ledger", 60, true)).level, "warning");
+
+  // And across the deadline itself.
+  const close = countdown(30, 100_000);
+  const nearly = evaluateDmsAlert(close.st, close.pol);
+  const past = projectDmsAlert(nearly, reference("ledger", 45, true));
+  assert.equal(past.level, "expired");
+  assert.equal(past.remainingSecs, -15);
+});
+
+test("a fresh projection never de-escalates the chain's own expired verdict", () => {
+  const { st, pol } = countdown(50_000, 100_000);
+  const alert = evaluateDmsAlert({ ...st, heartbeat_expired: true }, pol);
+  const projected = projectDmsAlert(alert, reference("ledger", 0, true));
+  assert.equal(projected.remainingSecs, 50_000);
+  assert.equal(projected.level, "expired");
+});
+
+test("a fresh ledger reference with no recorded age projects zero seconds", () => {
+  const { st, pol } = countdown(30_000, 100_000);
+  const alert = evaluateDmsAlert(st, pol);
+  const projected = projectDmsAlert(alert, reference("ledger", null, true));
+  assert.equal(projected.remainingSecs, 30_000);
+  assert.equal(projected.exact, true);
+});
+
+test("a fresh projection keeps the read's fraction when no grace total is known", () => {
+  const projected = projectDmsAlert(
+    {
+      level: "none",
+      remainingSecs: 5_000,
+      totalSecs: null,
+      fractionRemaining: 0.5,
+      elapsedSecs: 5_000,
+      expiresAtMs: null,
+    },
+    reference("ledger", 100, true),
+  );
+  assert.equal(projected.remainingSecs, 4_900);
+  assert.equal(projected.fractionRemaining, 0.5);
+});
+
+test("a browser-sourced reference freezes the countdown and never claims exactness", () => {
+  const { st, pol } = countdown(30_000, 100_000);
+  const alert = evaluateDmsAlert(st, pol);
+  const projected = projectDmsAlert(alert, resolveReferenceTime(null, 2_000_000_000));
+  assert.equal(projected.source, "browser");
+  assert.equal(projected.ageSecs, null);
+  assert.equal(projected.exact, false);
+  assert.equal(projected.remainingSecs, alert.remainingSecs);
+  assert.equal(projected.fractionRemaining, alert.fractionRemaining);
+  assert.equal(projected.level, alert.level);
+});
+
+test("a stale ledger reference keeps the read's level rather than escalating on age", () => {
+  const { st, pol } = countdown(25_030, 100_000);
+  const alert = evaluateDmsAlert(st, pol);
+  const projected = projectDmsAlert(alert, reference("ledger", 10_000, false));
+  assert.equal(projected.level, "none");
+  assert.equal(projected.remainingSecs, 25_030);
+  assert.equal(projected.exact, false);
+});
+
+test("an alert with no running clock projects to no numbers, keeping its level", () => {
+  const inert = evaluateDmsAlert(status(), null);
+  const projected = projectDmsAlert(inert, reference("ledger", 5, true));
+  assert.equal(projected.remainingSecs, null);
+  assert.equal(projected.fractionRemaining, null);
+  assert.equal(projected.level, "none");
+  assert.equal(projected.exact, false, "nothing exact can be claimed without a countdown");
+
+  const chainExpired = evaluateDmsAlert(status({ heartbeat_expired: true }), null);
+  assert.equal(projectDmsAlert(chainExpired, reference("ledger", 5, true)).level, "expired");
+});
+
+test("formatDmsDuration floors fractions and rolls over at each unit boundary", () => {
+  assert.equal(formatDmsDuration(0.9), "0s");
+  assert.equal(formatDmsDuration(59.999), "59s");
+  assert.equal(formatDmsDuration(59), "59s");
+  assert.equal(formatDmsDuration(60), "1m 0s");
+  assert.equal(formatDmsDuration(3_599), "59m 59s");
+  assert.equal(formatDmsDuration(3_600), "1h 0m");
+  assert.equal(formatDmsDuration(86_399), "23h 59m");
+  assert.equal(formatDmsDuration(86_400), "1d 0h");
+  assert.equal(formatDmsDuration(30 * 86_400 + 1), "30d 0h");
+  assert.equal(formatDmsDuration(-0.5), "0s");
+});

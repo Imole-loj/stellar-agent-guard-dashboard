@@ -56,13 +56,19 @@ export const INCIDENT_ACTION_IDS: readonly IncidentActionId[] = [
 ];
 
 /**
- * The `data-incident-action` value carried by the existing Emergency controls.
+ * The `data-incident-action` anchor value on Emergency's freeze control.
  *
- * A hand-off focuses these rather than clicking them: the operator still starts
- * the write themselves, so the existing confirmation is unavoidable, and the
- * panel cannot cause a signature by being clicked.
+ * A hand-off focuses this control rather than clicking it so the operator still
+ * initiates the write and sees the existing confirmation flow.
  */
 export const INCIDENT_FREEZE_ANCHOR = "freeze";
+
+/**
+ * The `data-incident-action` anchor value on Emergency's unfreeze control.
+ *
+ * A hand-off focuses this control rather than clicking it so the operator still
+ * initiates the write directly.
+ */
 export const INCIDENT_UNFREEZE_ANCHOR = "unfreeze";
 
 /** Where the operator completes an offered action. */
@@ -110,11 +116,13 @@ export interface IncidentRefusal {
   reason: string;
 }
 
+/** Complete partition of supported admin actions into offered and refused lists. */
 export interface IncidentPlan {
   offers: IncidentOffer[];
   refusals: IncidentRefusal[];
 }
 
+/** Inputs required to partition supported admin actions for the incident panel. */
 export interface IncidentActionInput {
   /** The flags the most recent live status read answered (`null` = it did not answer). */
   status: StatusFlags;
@@ -175,6 +183,35 @@ const ACTION_HANDOFFS: Record<IncidentActionId, IncidentHandoff> = {
   "revoke-policy": { kind: "route", href: "/configure", destination: "Configure" },
 };
 
+const REFUSAL_ALREADY_FROZEN =
+  "Chain reports the account is already admin-frozen — there is nothing to freeze.";
+const REFUSAL_NOT_FROZEN = "Chain reports the account is not frozen, so there is nothing to clear.";
+const REFUSAL_FROZEN_UNREAD = "The status read did not answer whether the account is frozen.";
+const REFUSAL_NO_POLICY = "No policy is installed, so the account is already in default deny.";
+const REFUSAL_POLICY_UNREAD = "The status read did not answer whether a policy is installed.";
+
+const SITUATION_NO_READ = "No live status read yet — nothing below is backed by chain state.";
+const SITUATION_ADMIN_UNREAD = "the admin freeze is unread";
+const SITUATION_ADMIN_FROZEN =
+  "the account is admin-frozen, so every call the agent makes is refused";
+const SITUATION_ADMIN_CLEAR = "the account is not admin-frozen";
+const SITUATION_HEARTBEAT_FIRED =
+  "the dead-man switch has fired, which blocks agent activity until a heartbeat lands";
+const SITUATION_HEARTBEAT_CURRENT = "the heartbeat is current";
+const SITUATION_NO_POLICY = "no policy is installed, so the account is in default deny";
+
+const BASIS_FAILED_WORDS =
+  "The last status read failed, so the actions above were not decided from chain state.";
+const BASIS_NEVER_WORDS =
+  "No successful status read has completed yet, so nothing here is backed by chain state.";
+
+const VERIFICATION_UNREAD_WORDS =
+  "The verification read failed, so nothing has been confirmed either way.";
+const VERIFICATION_UNCHANGED_WORDS =
+  "The re-read matches the read these actions were decided from.";
+
+const FLAG_UNREAD_WORDS = "not read";
+
 /** An admin action the console can perform somewhere other than this panel. */
 export interface ExternalAction {
   label: string;
@@ -200,62 +237,15 @@ export const ACTIONS_HELD_ELSEWHERE: readonly ExternalAction[] = [
   },
 ];
 
-/**
- * Partition the admin actions into offered and refused-with-a-reason.
- *
- * The gates are checked in the order the operator can act on them: no wallet
- * (connect one), then no usable read (retry it or take the runbook), then the
- * chain state that decides whether the action means anything. The last block
- * treats `null` as not-applicable rather than assuming a value, so an input
- * where the read failed cannot produce an offer by accident.
- */
-export function planIncidentActions(input: IncidentActionInput): IncidentPlan {
-  const offers: IncidentOffer[] = [];
-  const refusals: IncidentRefusal[] = [];
+function buildRefusal(id: IncidentActionId, reason: string): IncidentRefusal {
+  return { id, label: ACTION_LABELS[id], reason };
+}
 
-  const refuse = (id: IncidentActionId, reason: string): void => {
-    refusals.push({ id, label: ACTION_LABELS[id], reason });
+function refuseAllActions(reason: string): IncidentPlan {
+  return {
+    offers: [],
+    refusals: INCIDENT_ACTION_IDS.map((id) => buildRefusal(id, reason)),
   };
-  const refuseAll = (reason: string): IncidentPlan => {
-    for (const id of INCIDENT_ACTION_IDS) refuse(id, reason);
-    return { offers, refusals };
-  };
-
-  if (!input.walletConnected) return refuseAll(`${WRITE_DISABLED_HINT}.`);
-  if (input.preflightUnavailable !== null) return refuseAll(input.preflightUnavailable);
-
-  if (input.status.adminFrozen === true) {
-    refuse(
-      "freeze",
-      "Chain reports the account is already admin-frozen — there is nothing to freeze.",
-    );
-  } else {
-    offers.push(offer("freeze", input.status.adminFrozen === null));
-  }
-
-  if (input.status.adminFrozen === true) {
-    offers.push(offer("unfreeze", false));
-  } else {
-    refuse(
-      "unfreeze",
-      input.status.adminFrozen === false
-        ? "Chain reports the account is not frozen, so there is nothing to clear."
-        : "The status read did not answer whether the account is frozen.",
-    );
-  }
-
-  if (input.status.hasPolicy === true) {
-    offers.push(offer("revoke-policy", false));
-  } else {
-    refuse(
-      "revoke-policy",
-      input.status.hasPolicy === false
-        ? "No policy is installed, so the account is already in default deny."
-        : "The status read did not answer whether a policy is installed.",
-    );
-  }
-
-  return { offers, refusals };
 }
 
 function offer(id: IncidentActionId, unbackedByRead: boolean): IncidentOffer {
@@ -269,35 +259,90 @@ function offer(id: IncidentActionId, unbackedByRead: boolean): IncidentOffer {
   };
 }
 
+function refusalReasonFor(id: IncidentActionId, status: StatusFlags): string | null {
+  switch (id) {
+    case "freeze":
+      return status.adminFrozen === true ? REFUSAL_ALREADY_FROZEN : null;
+    case "unfreeze":
+      if (status.adminFrozen === true) return null;
+      return status.adminFrozen === false ? REFUSAL_NOT_FROZEN : REFUSAL_FROZEN_UNREAD;
+    case "revoke-policy":
+      if (status.hasPolicy === true) return null;
+      return status.hasPolicy === false ? REFUSAL_NO_POLICY : REFUSAL_POLICY_UNREAD;
+  }
+}
+
+function isUnbackedOffer(id: IncidentActionId, status: StatusFlags): boolean {
+  return id === "freeze" && status.adminFrozen === null;
+}
+
 /**
- * One sentence on what the chain currently reports, ahead of any button.
+ * Partition the admin actions into offered and refused-with-a-reason.
  *
- * It states the observed flags rather than a diagnosis: the panel's job is to
- * tell the operator what the account is doing right now, in the same words the
- * status read uses, and leave the judgement to them.
+ * The gates are checked in the order the operator can act on them: no wallet
+ * (connect one), then no usable read (retry it or take the runbook), then the
+ * chain state that decides whether the action means anything. Null flags are
+ * treated as unread rather than guessed at, except `freeze` pre-first-read
+ * which is marked `unbackedByRead: true`.
+ *
+ * @param input - Current status flags, wallet connection state, and preflight gate message.
+ * @returns Partition of all supported actions into `offers` and `refusals`.
+ * @example
+ * const plan = planIncidentActions({
+ *   status: { adminFrozen: false, heartbeatExpired: false, hasPolicy: true },
+ *   walletConnected: true,
+ *   preflightUnavailable: null,
+ * });
+ */
+export function planIncidentActions(input: IncidentActionInput): IncidentPlan {
+  if (!input.walletConnected) return refuseAllActions(`${WRITE_DISABLED_HINT}.`);
+  if (input.preflightUnavailable !== null) return refuseAllActions(input.preflightUnavailable);
+
+  const offers: IncidentOffer[] = [];
+  const refusals: IncidentRefusal[] = [];
+
+  for (const id of INCIDENT_ACTION_IDS) {
+    const refusalReason = refusalReasonFor(id, input.status);
+    if (refusalReason !== null) {
+      refusals.push(buildRefusal(id, refusalReason));
+    } else {
+      offers.push(offer(id, isUnbackedOffer(id, input.status)));
+    }
+  }
+
+  return { offers, refusals };
+}
+
+function describeAdminFreeze(adminFrozen: boolean | null): string {
+  if (adminFrozen === null) return SITUATION_ADMIN_UNREAD;
+  return adminFrozen ? SITUATION_ADMIN_FROZEN : SITUATION_ADMIN_CLEAR;
+}
+
+function describeHeartbeat(heartbeatExpired: boolean | null): string | null {
+  if (heartbeatExpired === true) return SITUATION_HEARTBEAT_FIRED;
+  if (heartbeatExpired === false) return SITUATION_HEARTBEAT_CURRENT;
+  return null;
+}
+
+/**
+ * Summarize what the chain currently reports as one sentence ahead of any button.
+ *
+ * States the observed flags rather than a diagnosis, in the same vocabulary as
+ * the status panel, leaving judgement to the operator.
+ *
+ * @param status - Tri-state status flags from the latest guard status snapshot.
+ * @returns Human-readable summary sentence describing the observed chain state.
+ * @example
+ * incidentSituation({ adminFrozen: true, heartbeatExpired: false, hasPolicy: true });
  */
 export function incidentSituation(status: StatusFlags): string {
   if (status.adminFrozen === null && status.heartbeatExpired === null) {
-    return "No live status read yet — nothing below is backed by chain state.";
+    return SITUATION_NO_READ;
   }
-  const parts: string[] = [];
-  parts.push(
-    status.adminFrozen === null
-      ? "the admin freeze is unread"
-      : status.adminFrozen
-        ? "the account is admin-frozen, so every call the agent makes is refused"
-        : "the account is not admin-frozen",
-  );
-  if (status.heartbeatExpired === true) {
-    parts.push(
-      "the dead-man switch has fired, which blocks agent activity until a heartbeat lands",
-    );
-  } else if (status.heartbeatExpired === false) {
-    parts.push("the heartbeat is current");
-  }
-  if (status.hasPolicy === false) {
-    parts.push("no policy is installed, so the account is in default deny");
-  }
+  const parts: string[] = [describeAdminFreeze(status.adminFrozen)];
+  const heartbeatClause = describeHeartbeat(status.heartbeatExpired);
+  if (heartbeatClause !== null) parts.push(heartbeatClause);
+  if (status.hasPolicy === false) parts.push(SITUATION_NO_POLICY);
   return `Chain currently reports: ${parts.join("; ")}.`;
 }
 
@@ -311,12 +356,15 @@ export interface IncidentBasis {
 }
 
 /**
- * Describe the read the action list was decided from.
+ * Describe the read that the action list was decided from.
  *
- * `readAt` is the instant *this* read completed, not the page load: the panel
- * must be able to say "decided from a read 4 minutes ago" while the header says
- * the feed last polled 4 seconds ago, because those are different reads and
- * collapsing them would overstate how much the console knows.
+ * `readAt` is the instant *this* read completed, not the page load, so stale
+ * status reads are disclosed honestly even when telemetry polls recently.
+ *
+ * @param input - Completion timestamp (`readAt`), read error string, and current epoch ms (`nowMs`).
+ * @returns Structured basis object describing whether the plan came from a read, a failure, or no read yet.
+ * @example
+ * describeIncidentBasis({ readAt: "2026-11-23T10:00:00.000Z", error: null, nowMs: 1795428240000 });
  */
 export function describeIncidentBasis(input: {
   readAt: string | null;
@@ -327,7 +375,7 @@ export function describeIncidentBasis(input: {
     return {
       kind: "failed",
       readAt: null,
-      words: "The last status read failed, so the actions above were not decided from chain state.",
+      words: BASIS_FAILED_WORDS,
       error: input.error,
     };
   }
@@ -335,8 +383,7 @@ export function describeIncidentBasis(input: {
     return {
       kind: "never",
       readAt: null,
-      words:
-        "No successful status read has completed yet, so nothing here is backed by chain state.",
+      words: BASIS_NEVER_WORDS,
       error: null,
     };
   }
@@ -358,6 +405,7 @@ export interface GuardStatusView {
 /** How the re-read compares with the read the plan was decided from. */
 export type IncidentVerdict = "changed" | "unchanged" | "incomplete" | "unread";
 
+/** Result of comparing the pre-action status flags against a fresh verification re-read. */
 export interface IncidentComparison {
   verdict: IncidentVerdict;
   /** Human names of the flags that moved, in the order the panel lists them. */
@@ -375,28 +423,16 @@ const FLAG_LABELS: Record<keyof StatusFlags, string> = {
 
 const FLAG_ORDER: readonly (keyof StatusFlags)[] = ["adminFrozen", "heartbeatExpired", "hasPolicy"];
 
-/**
- * Compare the verification re-read with the read behind the plan.
- *
- * A flag counts as changed only when *both* reads answered it and they disagree
- * — the same discipline as `transitionsBetween`, for the same reason: a move
- * into or out of "unknown" is a read that failed, not a chain that changed, and
- * reporting it as a change would tell an operator their freeze landed when all
- * that happened is that a second read came back.
- *
- * `incomplete` exists because a partial comparison must never be read as "no
- * change". "Nothing contradicted" is not the same sentence as "verified".
- */
-export function compareIncidentRead(before: StatusFlags, after: StatusFlags): IncidentComparison {
-  if (after.adminFrozen === null && after.heartbeatExpired === null && after.hasPolicy === null) {
-    return {
-      verdict: "unread",
-      changed: [],
-      uncomparable: [],
-      words: "The verification read failed, so nothing has been confirmed either way.",
-    };
-  }
+function allFlagsUnread(status: StatusFlags): boolean {
+  return (
+    status.adminFrozen === null && status.heartbeatExpired === null && status.hasPolicy === null
+  );
+}
 
+function collectFlagDiffs(
+  before: StatusFlags,
+  after: StatusFlags,
+): { changed: string[]; uncomparable: string[] } {
   const changed: string[] = [];
   const uncomparable: string[] = [];
   for (const flag of FLAG_ORDER) {
@@ -408,6 +444,36 @@ export function compareIncidentRead(before: StatusFlags, after: StatusFlags): In
     }
     if (was !== now) changed.push(`${FLAG_LABELS[flag]} ${now ? "set" : "cleared"}`);
   }
+  return { changed, uncomparable };
+}
+
+/**
+ * Compare the verification re-read with the status read behind the plan.
+ *
+ * A flag counts as changed only when both reads answered it and they disagree;
+ * transitions into or out of `null` are recorded as `uncomparable` so a partial
+ * read cannot masquerade as confirmation or change.
+ *
+ * @param before - Status flags from the read the action list was decided from.
+ * @param after - Status flags from the operator-initiated verification re-read.
+ * @returns Comparison verdict, changed/uncomparable flag lists, and summary text.
+ * @example
+ * compareIncidentRead(
+ *   { adminFrozen: false, heartbeatExpired: false, hasPolicy: true },
+ *   { adminFrozen: true, heartbeatExpired: false, hasPolicy: true },
+ * );
+ */
+export function compareIncidentRead(before: StatusFlags, after: StatusFlags): IncidentComparison {
+  if (allFlagsUnread(after)) {
+    return {
+      verdict: "unread",
+      changed: [],
+      uncomparable: [],
+      words: VERIFICATION_UNREAD_WORDS,
+    };
+  }
+
+  const { changed, uncomparable } = collectFlagDiffs(before, after);
 
   if (changed.length > 0) {
     return {
@@ -433,7 +499,7 @@ export function compareIncidentRead(before: StatusFlags, after: StatusFlags): In
     verdict: "unchanged",
     changed,
     uncomparable,
-    words: "The re-read matches the read these actions were decided from.",
+    words: VERIFICATION_UNCHANGED_WORDS,
   };
 }
 
@@ -466,11 +532,15 @@ export interface IncidentFlagRow {
 }
 
 /**
- * The three flags as rows, for the verification block.
+ * Format the three status flags as display rows for the verification block.
  *
- * Deliberately colour-free: this list answers "what did that read say", and a
- * pill would turn a fact into a verdict. An unread flag is labelled as unread
- * rather than shown with the word a missing value would take.
+ * Unread flags are labelled `"not read"` with `unread: true` rather than falling
+ * back to falsy wording.
+ *
+ * @param status - Tri-state status flags returned by the verification read.
+ * @returns Ordered list of flag rows for rendering.
+ * @example
+ * describeIncidentFlags({ adminFrozen: true, heartbeatExpired: false, hasPolicy: null });
  */
 export function describeIncidentFlags(status: StatusFlags): IncidentFlagRow[] {
   return FLAG_ORDER.map((flag) => ({
@@ -481,7 +551,7 @@ export function describeIncidentFlags(status: StatusFlags): IncidentFlagRow[] {
 }
 
 function flagWords(flag: keyof StatusFlags, value: boolean | null): string {
-  if (value === null) return "not read";
+  if (value === null) return FLAG_UNREAD_WORDS;
   switch (flag) {
     case "adminFrozen":
       return value ? "set" : "clear";
@@ -492,7 +562,14 @@ function flagWords(flag: keyof StatusFlags, value: boolean | null): string {
   }
 }
 
-/** The three flags of a `status()` reply, or all-`null` for a failed read. */
+/**
+ * Convert a `status()` response view into tri-state `StatusFlags`, or all-`null` when unread.
+ *
+ * @param status - Decoded guard status fields, or `null` when the read failed.
+ * @returns Tri-state `StatusFlags` object preserving `null` for unread states.
+ * @example
+ * flagsFromStatus(null); // { adminFrozen: null, heartbeatExpired: null, hasPolicy: null }
+ */
 export function flagsFromStatus(status: GuardStatusView | null): StatusFlags {
   if (!status) return { adminFrozen: null, heartbeatExpired: null, hasPolicy: null };
   return {

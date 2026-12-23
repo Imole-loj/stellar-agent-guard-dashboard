@@ -6,7 +6,7 @@ This guide covers everything you need to know to create, style, test, and integr
 
 ## Overview
 
-`stellar-agent-guard-dashboard` is an operator console for [`stellar-agent-guard`](https://github.com/aigbagbobila/stellar-agent-guard-contracts). It is a pure client-side Next.js application that holds no private keys and runs no server runtime. Every number displayed in the dashboard is read directly on-chain from Soroban RPC or derived from verified telemetry, and every write is signed by the operator's own wallet in Freighter.
+`stellar-agent-guard-dashboard` is an operator console for [`stellar-agent-guard`](https://github.com/aigbagbobila/stellar-agent-guard-contracts). It is a pure client-side Next.js application that holds no private keys and runs no server runtime. Every number displayed in the dashboard is read directly on-chain from Soroban RPC or derived from verified telemetry, and every write is signed by the operator's own browser wallet (Freighter, Albedo or xBull).
 
 ### What Dashboard Widgets and Panels Are
 
@@ -70,7 +70,7 @@ The dashboard follows a unidirectional, context-driven architecture:
 
 - **Node.js**: `>= 24.0.0` (as declared in [`package.json`](../../package.json) `"engines"`).
 - **npm**: `>= 10.0.0` (or the version bundled with Node 24).
-- **Freighter Wallet**: Browser extension configured for Stellar Testnet for manual verification.
+- **Browser wallet** (Freighter, Albedo or xBull): Configured for Stellar Testnet for manual verification of writes. Reads, telemetry and layout checks need no wallet.
 
 ### Local Development Commands
 
@@ -377,23 +377,24 @@ All styling adheres to the CSS variables in [`app/globals.css`](../../app/global
 
 ### 3. Reusable Components in `components/bits.tsx`
 
-| Component           | Props                                                                     | Description                                                      |
-| :------------------ | :------------------------------------------------------------------------ | :--------------------------------------------------------------- |
-| `<Stat />`          | `label`, `value`, `note?`, `tone?` (`"ok"` \| `"warn"` \| `"danger"`)     | Standard metric card inside a `.grid`.                           |
-| `<Read />`          | `result: ReadResult<T>`, `label: string`, `render: (val: T) => ReactNode` | Strictly renders value or `<ErrorBlock>`.                        |
-| `<ErrorBlock />`    | `title: string`, `detail: string`                                         | Formatted error banner with red accent border.                   |
-| `<AmountDisplay />` | `stroops: bigint \| number \| string`, `symbol?`, `decimals?`             | Accessible toggle button between human-readable and raw stroops. |
-| `<ScopeNotice />`   | `compact?: boolean`                                                       | Standardized enforcement boundary notice.                        |
-| `<OutcomeList />`   | `steps: Array<{ label, result }>`                                         | Transaction progress and outcome log.                            |
-| `short()`           | `(val: string, head = 6, tail = 4)`                                       | Truncates addresses and hashes with ellipsis (`…`).              |
-| `relativeTime()`    | `(iso: string \| null)`                                                   | Converts ISO timestamps to relative `"Xs ago"` / `"Xm ago"`.     |
-| `starLink()`        | `(hash: string)`                                                          | Clickable link to StellarExpert Testnet explorer.                |
+| Component           | Props                                                                     | Description                                                          |
+| :------------------ | :------------------------------------------------------------------------ | :------------------------------------------------------------------- |
+| `<Stat />`          | `label`, `value`, `note?`, `tone?` (`"ok"` \| `"warn"` \| `"danger"`)     | Standard metric card inside a `.grid`.                               |
+| `<Read />`          | `result: ReadResult<T>`, `label: string`, `render: (val: T) => ReactNode` | Strictly renders value or `<ErrorBlock>`.                            |
+| `<ErrorBlock />`    | `title: string`, `detail: string`                                         | Formatted error banner with red accent border.                       |
+| `<EmptyState />`    | `title`, `hint`, `details?`, `action?`, `className?`, `testId?`           | Shared titled empty state with a hint and optional recovery control. |
+| `<AmountDisplay />` | `stroops: bigint \| number \| string`, `symbol?`, `decimals?`             | Accessible toggle button between human-readable and raw stroops.     |
+| `<ScopeNotice />`   | `compact?: boolean`                                                       | Standardized enforcement boundary notice.                            |
+| `<OutcomeList />`   | `steps: Array<{ label, result }>`                                         | Transaction progress and outcome log.                                |
+| `short()`           | `(val: string, head = 6, tail = 4)`                                       | Truncates addresses and hashes with ellipsis (`…`).                  |
+| `relativeTime()`    | `(iso: string \| null)`                                                   | Converts ISO timestamps to relative `"Xs ago"` / `"Xm ago"`.         |
+| `starLink()`        | `(hash: string)`                                                          | Clickable link to StellarExpert Testnet explorer.                    |
 
 ---
 
 ## Accessibility
 
-All components must comply with WCAG 2.1 AA standards. Automated audits (`axe-core`) run in CI via [`tests/unit/a11yAudit.test.ts`](../../tests/unit/a11yAudit.test.ts).
+All components must comply with WCAG 2.1 AA standards. The full expectations — keyboard, focus, announcements, contrast, reduced motion, reflow, tables and empty states — are in [Accessibility Expectations](./accessibility.md). Automated audits (`axe-core`) run in CI via [`tests/unit/a11yAudit.test.ts`](../../tests/unit/a11yAudit.test.ts).
 
 ### 1. Semantic HTML & Labeling
 
@@ -437,6 +438,27 @@ export function ExportButton() {
 - Use `"polite"` (default) for routine status changes.
 - Use `"assertive"` exclusively for critical alerts (e.g., emergency freeze confirmation).
 
+#### Transaction progress (`TxProgressStatus`)
+
+Wallet-authorized writes do **not** call `announce()` for their progress. `invokeWithWallet` (in [`lib/guard/submit.ts`](../../lib/guard/submit.ts)) reports through [`lib/guard/txProgress.ts`](../../lib/guard/txProgress.ts), and [`components/TxProgressStatus.tsx`](../../components/TxProgressStatus.tsx) — mounted once in the root layout, next to the announcer — renders it as one concise line:
+
+| When                                                | Region          | Example                                                                       |
+| --------------------------------------------------- | --------------- | ----------------------------------------------------------------------------- |
+| Simulation starts                                   | `role="status"` | `Policy install: simulating`                                                  |
+| First wallet prompt                                 | `role="status"` | `Policy install: waiting for wallet approval`                                 |
+| Broadcast accepted                                  | `role="status"` | `Policy install: submitted, waiting for confirmation`                         |
+| Confirmed / exported                                | `role="status"` | `Policy install confirmed on ledger 201`                                      |
+| Refused / failed / declined / interrupted / errored | `role="alert"`  | `Freeze refused during the guard's enforcement check — nothing was broadcast` |
+
+The rules the tracker enforces (and `tests/unit/txProgress.test.ts` pins):
+
+- **Each stage is spoken once.** Stages only move forward within a run, so a second wallet prompt (authorization entry, then envelope) or a retried simulation stays silent.
+- **Every line names the operation, and every run ends with an outcome** — including a write that throws, so the region never sits on "waiting for wallet approval".
+- **Envelope contents are never spoken.** Lines are built from a fixed vocabulary plus the contract function name, which is used only when it is a plain Soroban symbol. XDR, signatures, arguments, hashes, contract addresses and raw network errors stay on screen in the panel that started the write.
+- A newer write supersedes an older one; the older run's late updates are ignored.
+
+Component-level outcomes that need a chain re-read (for example "Account frozen") are still announced through `announce()` by the panel that verified them.
+
 ### 4. Color-Independent Communication
 
 Never rely on color alone to communicate state:
@@ -445,9 +467,21 @@ Never rely on color alone to communicate state:
 - Pair `--danger` with `"FROZEN"` or `"blocked"`.
 - Pair `--warn` with `"PAUSED"` or `"expired"`.
 
+### 5. Empty States
+
+Render a genuinely empty data surface with the shared `EmptyState` from `components/bits.tsx`, not a
+new paragraph. Pass a title, a hint and an optional recovery control (for example clear the filter
+or register a guard). Never use an empty state for a failed read — render `ErrorBlock` instead. See
+[Accessibility Expectations — Empty states](./accessibility.md#empty-states).
+
 ---
 
 ## Data and Error Handling Standards
+
+> [!IMPORTANT]
+> A panel that reads chain state must also meet the read-panel contract in
+> [Adding a Dashboard Read Panel](./adding-a-read-panel.md): typed outcomes, freshness, cancellation
+> of stale reads, accessible errors, and the tests for each.
 
 ### 1. No Mock Data
 
@@ -455,7 +489,7 @@ Never rely on color alone to communicate state:
 > Hardcoding mock numbers, fallback balances, or simulated events inside production widget code is strictly prohibited.
 
 - **No Fallback Zeros**: Never write `value ?? 0` or `snapshot?.status?.value || defaultStatus`. If an on-chain read fails or is pending, show the loading indicator or `<ErrorBlock>`. A fallback zero turns a network outage into what looks like an empty policy or a zero-balance account.
-- **Demo Mode Isolation**: Synthetic data exists solely in [`lib/guard/demoFixtures.ts`](../../lib/guard/demoFixtures.ts). It activates only when explicitly requested (`NEXT_PUBLIC_DEMO_MODE=true` or `?demo=true`). Production widgets must remain completely agnostic of demo mode and rely purely on the data provided by `useGuard()`.
+- **Demo Mode Isolation**: Synthetic data exists solely in [`lib/guard/demoFixtures.ts`](../../lib/guard/demoFixtures.ts). It activates only when explicitly requested (`NEXT_PUBLIC_DEMO_MODE=true` or `?demo=true`). Production widgets must remain completely agnostic of demo mode and rely purely on the data provided by `useGuard()`. Demo mode is read-only on every route, including a write route opened directly: connecting a wallet is refused (the wallet bar explains why), so nothing can be signed or submitted. `tests/e2e/demoReadOnly.spec.ts` asserts this per route.
 
 ### 2. No Floating-Point Amounts
 
@@ -481,7 +515,7 @@ Every widget must explicitly account for four distinct UI states:
 
 1. **Loading State**: When data is being fetched (`!snapshot && !snapshotError`).
 2. **Error State**: When RPC fails (`snapshotError` or `!result.ok`). Render `<ErrorBlock>`.
-3. **Empty State**: When on-chain data is empty (e.g., zero events recorded, no spend in rolling window, no policy installed). Render a descriptive message.
+3. **Empty State**: When on-chain data is genuinely empty (e.g., zero events recorded, no spend in rolling window, no policy installed). Render the shared `<EmptyState>` with a title, hint and recovery control where one exists.
 4. **Success / Populated State**: When valid on-chain data is present.
 
 ---

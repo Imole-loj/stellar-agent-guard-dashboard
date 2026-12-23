@@ -24,28 +24,180 @@
  * would be a lie. So undated rows are kept and counted separately, and the preview
  * says so.
  *
- * No secret or wallet material can enter, by construction rather than by review:
- * the column list is imported from `eventExport.ts` (so the preview cannot drift
- * from the exporter), and that list has no column fed by `event.data`, which is
- * where an event's decoded payload lives. The input to this module is
- * `GuardEvent[]` — nothing reads browser storage, so "unrelated browser-local
+ * No secret or wallet material can enter the **CSV or JSON** export, by
+ * construction rather than by review: their column list is imported from
+ * `eventExport.ts` (so the preview cannot drift from the exporter), and that list
+ * has no column fed by `event.data`, which is where an event's decoded payload
+ * lives. The NDJSON and audit-log formats *do* write `data` — they are forensic
+ * records, and `EXPORT_FORMAT_SCHEMAS` says which is which rather than leaving
+ * the operator to infer it from one shared field list. The input to this module
+ * is `GuardEvent[]` — nothing reads browser storage, so "unrelated browser-local
  * data" cannot be reached even accidentally.
  */
 
 import type { GuardEvent } from "stellar-agent-guard-sdk";
 import { EVENT_EXPORT_COLUMNS } from "./eventExport.ts";
+import { TELEMETRY_CSV_COLUMNS } from "./telemetryExport.ts";
+import { AUDIT_EVENT_FIELDS } from "./exportFormats.ts";
 import type { TimeRange } from "./ledgerTime.ts";
 
 /**
- * The event fields the exporter deliberately never writes.
+ * The event fields the CSV and JSON exporters deliberately never write.
  *
  * `data` is the decoded contract payload (`{ by }` for admin events, and for an
  * auth decision whatever the caller carried). It is the only field on a
  * `GuardEvent` that can hold operator-relevant but export-sensitive material, so
- * naming the omission in the preview is what makes "secrets are not in here" a
- * statement the operator can check rather than one they must trust.
+ * naming the omission in the preview is what makes "those two files carry no
+ * secrets" a statement the operator can check rather than one they must trust.
+ * The NDJSON and audit-log formats write it, and say so in the same preview.
  */
 export const EXPORT_OMITTED_FIELDS = ["data"] as const;
+
+/** The downloads the panel offers, by what they are called in the preview. */
+export type ExportFormatId = "csv" | "json" | "ndjson" | "audit";
+
+/**
+ * What one export format actually writes.
+ *
+ * The field lists are imported from the writers rather than retyped, because the
+ * preview is the operator's only view of the file before they take it: a list
+ * copied by hand goes stale in exactly the way that matters — a field added to
+ * an exporter and never named to the person downloading it.
+ *
+ * `originFields` is the point of #490. A refused simulation was never broadcast,
+ * so a diagnostic row must not read as a settled one in any format, and the way
+ * a reader tells them apart is named here rather than left to be discovered in a
+ * spreadsheet.
+ */
+export interface ExportFormatSchema {
+  id: ExportFormatId;
+  /** How the panel's own button names this download. */
+  button: string;
+  fields: readonly string[];
+  originFields: readonly string[];
+  /** Whether the decoded event payload (`data`) is written by this format. */
+  carriesPayload: boolean;
+  /** The one thing the field list cannot say: how the bytes are arranged. */
+  note: string;
+}
+
+export const EXPORT_FORMAT_SCHEMAS: readonly ExportFormatSchema[] = [
+  {
+    id: "csv",
+    button: "Export CSV",
+    fields: EVENT_EXPORT_COLUMNS,
+    originFields: ["source"],
+    carriesPayload: false,
+    note: "BOM-prefixed, so Excel reads it as UTF-8",
+  },
+  {
+    id: "json",
+    button: "Export JSON",
+    // One writer family: the JSON export is the same rows, plus the version and
+    // column list around them.
+    fields: EVENT_EXPORT_COLUMNS,
+    originFields: ["source"],
+    carriesPayload: false,
+    note: "one object: schemaVersion, columns, guard, rows",
+  },
+  {
+    id: "ndjson",
+    button: "Export NDJSON",
+    fields: TELEMETRY_CSV_COLUMNS,
+    originFields: ["source"],
+    carriesPayload: true,
+    note: "one object per line, no header",
+  },
+  {
+    id: "audit",
+    button: "Export audit log",
+    fields: AUDIT_EVENT_FIELDS,
+    // A diagnostic row has no ledger close, so the audit record says which clock
+    // its `timestamp` came from as well as where the row came from.
+    originFields: ["source", "timestampSource"],
+    carriesPayload: true,
+    note: "a header line, then one record per event, with the raw event XDR",
+  },
+];
+
+/** The outcome of looking up a format by an id the type system has not vouched for. */
+export type ExportFormatLookup =
+  { ok: true; schema: ExportFormatSchema } | { ok: false; error: "unknown-format"; id: string };
+
+/**
+ * Look up a format by an arbitrary string, reporting an unknown id as a value.
+ *
+ * @param id - The candidate format id.
+ * @returns The schema, or a typed `unknown-format` error. Never throws.
+ */
+export function findExportFormatSchema(id: string): ExportFormatLookup {
+  const schema = EXPORT_FORMAT_SCHEMAS.find((entry) => entry.id === id);
+  return schema ? { ok: true, schema } : { ok: false, error: "unknown-format", id };
+}
+
+/**
+ * The schema for a statically known format id.
+ *
+ * Throws only when the type system was bypassed; use `findExportFormatSchema()`
+ * for an id that arrives as a plain string.
+ */
+export function exportFormatSchema(id: ExportFormatId): ExportFormatSchema {
+  const found = findExportFormatSchema(id);
+  if (!found.ok) throw new Error(`no export schema for "${id}"`);
+  return found.schema;
+}
+
+/**
+ * The tooltip for one export button, built from the same table the preview uses.
+ *
+ * Written as a function rather than as four strings in the component so the
+ * control can never advertise a field list the writer disagrees with.
+ */
+export function exportFormatTitle(id: ExportFormatId): string {
+  const schema = exportFormatSchema(id);
+  return (
+    `${schema.button} writes ${schema.fields.length} field(s): ` +
+    `${schema.fields.join(", ")} — origin in ${schema.originFields.join(" and ")}, ` +
+    `${schema.carriesPayload ? "including" : "without"} the decoded event payload. ` +
+    `${schema.note}. Fields are documented in docs/export-schema.md.`
+  );
+}
+
+/**
+ * The formats that share one field list, as preview lines.
+ *
+ * CSV and JSON are the same columns — they share the imported array, so they
+ * group by that identity rather than by a re-joined string — and read as one
+ * line instead of two that differ only in the name of the button.
+ */
+function fieldLines(schemas: readonly ExportFormatSchema[]): string[] {
+  const groups: { names: string[]; schema: ExportFormatSchema }[] = [];
+  for (const schema of schemas) {
+    const name = schema.button.replace(/^Export /, "").toLowerCase();
+    const existing = groups.find((group) => group.schema.fields === schema.fields);
+    if (existing) existing.names.push(name);
+    else groups.push({ names: [name], schema });
+  }
+  return groups.map((group) => {
+    const origin = group.schema.originFields.map((field) => `"${field}"`).join(" and ");
+    const payload = group.schema.carriesPayload ? "and the decoded payload" : "no decoded payload";
+    return `Fields (${group.names.join(", ")}): ${group.schema.fields.join(", ")} — origin in ${origin}, ${payload}`;
+  });
+}
+
+/**
+ * How a diagnostic row distinguishes itself, in the words of the format that
+ * carries it — the claim #490 asks every export to be able to support.
+ */
+export const DIAGNOSTIC_ROW_STATEMENT =
+  'A refused simulation reads as one: its origin field is "diagnostic", and it has no ledger, ' +
+  "no ledger close time and no transaction hash, because it was never broadcast.";
+
+/** Why a range could not be applied. */
+export type ExportRangeError = "invalid-bound";
+
+/** The range line shown in place of any label when the range could not be applied. */
+export const INVALID_RANGE_LABEL = "Invalid time range — no rows selected";
 
 export interface ExportScope<T extends GuardEvent = GuardEvent> {
   /** Inclusive lower bound actually applied, ISO, or null when unbounded. */
@@ -56,6 +208,12 @@ export interface ExportScope<T extends GuardEvent = GuardEvent> {
   rangeLabel: string;
   /** True when neither bound was supplied, i.e. the live tail as displayed. */
   unbounded: boolean;
+  /**
+   * Set when a bound is not a representable instant (NaN, infinite, or outside
+   * what a `Date` can hold). The scope then selects nothing: ignoring the bad
+   * bound would export rows the operator meant to leave out.
+   */
+  rangeError: ExportRangeError | null;
   /**
    * The exact rows the export will be built from. Give these to
    * `eventsToCsv()` / `eventsToJson()` and the counts above are the file's.
@@ -104,15 +262,27 @@ function isWithin(iso: string | null, fromBound: number | null, toBound: number 
   return true;
 }
 
+/** Whether a bound is absent or an instant `Date` can represent. */
+function isUsableBound(unixSecs: number | null): boolean {
+  return unixSecs === null || !Number.isNaN(new Date(unixSecs * 1000).getTime());
+}
+
 function isoOf(unixSecs: number | null): string | null {
-  return unixSecs === null ? null : new Date(unixSecs * 1000).toISOString();
+  if (unixSecs === null || !isUsableBound(unixSecs)) return null;
+  return new Date(unixSecs * 1000).toISOString();
+}
+
+function describeRange(range: TimeRange | null): string {
+  if (range === null) return "Live tail — no time bound";
+  return `${isoOf(range.fromUnixSecs) ?? "the beginning"} → ${isoOf(range.toUnixSecs) ?? "now"}`;
 }
 
 /**
  * Resolve the range into the rows and the numbers to show alongside them.
  *
  * Order is preserved: the export keeps whatever order the feed displayed, so the
- * preview and the file agree on sequence as well as on count.
+ * preview and the file agree on sequence as well as on count. An unusable bound is
+ * reported through `rangeError` with no rows selected, never thrown.
  */
 export function buildExportScope<T extends GuardEvent>(input: {
   events: readonly T[];
@@ -126,9 +296,12 @@ export function buildExportScope<T extends GuardEvent>(input: {
   const fromMs = fromSecs === null ? null : fromSecs * 1000;
   const toMsBound = toSecs === null ? null : toSecs * 1000;
 
+  const rangeError: ExportRangeError | null =
+    isUsableBound(fromSecs) && isUsableBound(toSecs) ? null : "invalid-bound";
+
   const rows: T[] = [];
   let undatedIncluded = 0;
-  for (const event of input.events) {
+  for (const event of rangeError === null ? input.events : []) {
     const instant = eventInstant(event);
     if (instant === null) {
       undatedIncluded += 1;
@@ -139,17 +312,16 @@ export function buildExportScope<T extends GuardEvent>(input: {
   }
 
   const diagnosticRows = rows.filter((event) => event.source === "diagnostic").length;
-  const excludedByRange = input.events.length - rows.length;
+  // No range was applied when it was unusable, so none of the rows fell outside it.
+  const excludedByRange = rangeError === null ? input.events.length - rows.length : 0;
 
   return {
     fromIso: isoOf(fromSecs),
     toIso: isoOf(toSecs),
     unbounded: range === null || (fromSecs === null && toSecs === null),
+    rangeError,
     rangeLabel:
-      input.rangeLabel ??
-      (range === null
-        ? "Live tail — no time bound"
-        : `${isoOf(fromSecs) ?? "the beginning"} → ${isoOf(toSecs) ?? "now"}`),
+      rangeError === null ? (input.rangeLabel ?? describeRange(range)) : INVALID_RANGE_LABEL,
     rows,
     rowCount: rows.length,
     considered: input.events.length,
@@ -182,9 +354,14 @@ export function describeExportScope(scope: ExportScope): string[] {
       `${scope.undatedIncluded} undated row(s) included regardless of range — a refused decision has no ledger close time`,
     );
   }
-  lines.push(`Fields: ${scope.fields.join(", ")}`);
+  // #490: the field list belongs to each format, not to the panel. One shared
+  // list would describe one download and misdescribe three — including the
+  // claim about the decoded payload, which is true of CSV and JSON only.
+  lines.push(...fieldLines(EXPORT_FORMAT_SCHEMAS));
+  lines.push(DIAGNOSTIC_ROW_STATEMENT);
   lines.push(
-    `Not exported: ${scope.omittedFields.join(", ")} — the decoded event payload, so no wallet material or secrets can appear`,
+    `Not exported by CSV or JSON: ${scope.omittedFields.join(", ")} — the decoded event payload; ` +
+      "the NDJSON and audit log carry it, as their field lists above say.",
   );
   return lines;
 }

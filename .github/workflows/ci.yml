@@ -45,6 +45,21 @@ jobs:
       - name: No-server boundary
         run: npm run check:no-server
 
+      # The vendored SDK tarball is a security-sensitive build input. This hashes
+      # the committed bytes against vendor/sdk-provenance.json and the lockfile
+      # without unpacking or running anything from the tarball.
+      - name: Vendored SDK provenance
+        run: npm run check:sdk-provenance
+
+      # Names README routes with no page (and pages with no README entry).
+      - name: Route documentation
+        run: npm run check:doc-routes
+
+      # Secret-like content scan. Prints rule/path/line only, never the match,
+      # and appends the outcome to the job summary; a finding fails the job.
+      - name: Security scan
+        run: npm run check:security-scan
+
       # Formatting is a separate gate from linting: eslint-config-next carries
       # no stylistic rules, so prettier is the only thing that can catch
       # whitespace/line-ending drift. It runs before the tests so a format
@@ -77,12 +92,14 @@ jobs:
       - name: Enforcement-scope statement is consistent
         run: node --test tests/unit/scopeStatement.test.ts
 
-      # Browser end-to-end suites (issues #112/#113): the operator lifecycle
-      # and the telemetry filter/export paths, driven through the real pages in
-      # headless Chromium against an in-process mock chain — no testnet, no
-      # network. These live inside the required `ci` job rather than beside it
-      # so branch protection (which requires the check named `ci`) actually
-      # gates on them.
+      # Browser end-to-end suites (issues #112/#113/#550): the operator
+      # lifecycle, the telemetry filter/export paths, and a per-route smoke pass
+      # over `/`, `/configure`, `/deploy`, `/fleet` and `/panic` — each driven
+      # through the real pages in headless Chromium against an in-process mock
+      # chain, with no wallet, no testnet and no network. The smoke suite also
+      # fails on a page error or hydration mismatch, which unit tests cannot see.
+      # These live inside the required `ci` job rather than beside it so branch
+      # protection (which requires the check named `ci`) actually gates on them.
       #
       # The perf benchmark (tests/perf, #114) is deliberately absent:
       # frame-rate assertions depend on the runner's GPU/CPU, so it runs

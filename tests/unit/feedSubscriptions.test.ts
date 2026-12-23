@@ -7,6 +7,7 @@ import {
   FEED_GUARD_CAP,
   MultiGuardFeed,
   attributionLabel,
+  feedGapNotices,
   matchesGuardFilter,
   toggleGuardFilter,
   type FeedSource,
@@ -316,5 +317,86 @@ describe("guard-chip filter composition (issue #23)", () => {
   it("falls back to the address when a guard has no registry label", () => {
     assert.equal(attributionLabel(GUARD_D, [source(GUARD_A, "Guard A")]), GUARD_D);
     assert.equal(attributionLabel(null, [source(GUARD_A, "Guard A")]), null);
+  });
+});
+describe("additional feed subscription guards", () => {
+  it("reports gaps and preserves gap memory after a failed poll", async () => {
+    const feed = new MultiGuardFeed({
+      createFeed: (guard) => {
+        let n = 0;
+        return {
+          guard,
+          async pollOnce() {
+            n += 1;
+            if (n === 1) {
+              return {
+                events: [],
+                cursor: "c",
+                latestLedger: 10,
+                gaps: {
+                  lost: [
+                    {
+                      reason: "history_pruned" as const,
+                      fromLedger: 1,
+                      toLedger: 2,
+                      detectedAtLedger: 10,
+                    },
+                  ],
+                  unsettled: {
+                    reason: "cursor_regressed" as const,
+                    fromLedger: 8,
+                    toLedger: 9,
+                    detectedAtLedger: 10,
+                  },
+                },
+              };
+            }
+            throw new Error("temporary rpc failure");
+          },
+        };
+      },
+    });
+    feed.sync([source(GUARD_A, "Guard A")]);
+    const first = await feed.pollAll();
+    assert.equal(first.watch[0]!.gaps?.lost.length, 1);
+    assert.equal(feedGapNotices(first.watch).length, 1);
+
+    const second = await feed.pollAll();
+    assert.equal(second.watch[0]!.ok, false);
+    assert.equal(second.watch[0]!.gaps?.lost.length, 1);
+    assert.equal(second.watch[0]!.gaps?.unsettled?.fromLedger, 8);
+  });
+
+  it("does not recreate existing runner or poll after stopAll", async () => {
+    let created = 0;
+    const feed = new MultiGuardFeed({
+      createFeed: (guard) => {
+        created += 1;
+        return { guard, pollOnce: async () => ({ events: [], cursor: "", latestLedger: 0 }) };
+      },
+    });
+    feed.sync([source(GUARD_A, "A")]);
+    feed.sync([source(GUARD_A, "A renamed")]);
+    assert.equal(created, 1);
+    assert.deepEqual(feed.guards(), [{ guard: GUARD_A, label: "A renamed" }]);
+    feed.stopAll();
+    const res = await feed.pollAll();
+    assert.deepEqual(res, { events: [], latestLedger: null, watch: [] });
+  });
+
+  it("handles zero cap and dropped status reporting", async () => {
+    const feed = new MultiGuardFeed({
+      cap: 0,
+      createFeed: (guard) => ({
+        guard,
+        pollOnce: async () => ({ events: [], cursor: "", latestLedger: 0 }),
+      }),
+    });
+    feed.sync([source(GUARD_A, "A")]);
+    assert.equal(feed.listenerCount(), 0);
+    assert.equal(feed.isCapped(), true);
+    assert.deepEqual(feed.dropped(), [{ guard: GUARD_A, label: "A" }]);
+    const page = await feed.pollAll();
+    assert.deepEqual(page.watch, []);
   });
 });

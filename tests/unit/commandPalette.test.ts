@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import { test, before, afterEach } from "node:test";
 import { installDom, loadReact, Act as _act, sleep } from "./domHarness.ts";
-import { fuzzyMatch } from "../../lib/guard/commands.ts";
+import {
+  fuzzyMatch,
+  fuzzyMatchNormalized,
+  normalizeCommandText,
+} from "../../lib/guard/commands.ts";
 import { CommandPaletteInner } from "../../components/CommandPalette.tsx";
 import { clearAnnouncements, pendingAnnouncements } from "../../lib/guard/useAnnounce.ts";
 
@@ -36,6 +40,21 @@ test("fuzzyMatch works correctly", () => {
   assert.equal(fuzzyMatch("nav", "Go to Navigation"), true);
   assert.equal(fuzzyMatch("cmd", "Command"), true);
   assert.equal(fuzzyMatch("xyz", "Command"), false);
+});
+
+test("normalized fuzzy matching gives the same answers as fuzzyMatch", () => {
+  const texts = ["Go to Console", "Switch to My Guard (GABC...)", "Trigger Emergency Freeze", ""];
+  const queries = ["", "   ", "nav", "GOTO", "guard my", "xyz", "  Freeze  "];
+  for (const query of queries) {
+    for (const text of texts) {
+      const expected = query === "" ? true : fuzzyMatch(query, text);
+      const actual =
+        query === ""
+          ? true
+          : fuzzyMatchNormalized(normalizeCommandText(query), normalizeCommandText(text));
+      assert.equal(actual, expected, `query ${JSON.stringify(query)} text ${JSON.stringify(text)}`);
+    }
+  }
 });
 
 test("opens on Cmd+K, filters commands, and dispatches action on Enter", async () => {

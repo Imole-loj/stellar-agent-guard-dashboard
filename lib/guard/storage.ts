@@ -1,5 +1,6 @@
 import { scValToNative, xdr } from "@stellar/stellar-sdk";
 import { hashToHex, jsonWithBigints, toHex } from "./scval.ts";
+import { findSecretKeyInText } from "./inputSanitizer.ts";
 import { ADDRESS_BOOK_STORAGE_KEY } from "./addressBook.ts";
 import { ALERT_SETTINGS_STORAGE_KEY } from "./audioAlert.ts";
 import { DENSITY_STORAGE_KEY } from "./densityStore.ts";
@@ -961,4 +962,154 @@ export function clearOperatorStorageCategory(
       break;
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// Browser storage leakage audit (issue #782)
+// ---------------------------------------------------------------------------
+
+/** A reason a stored value must not remain in browser storage. */
+export type StorageLeakReason =
+  | "Stellar secret seed"
+  | "private key material"
+  | "embedded URL credentials"
+  | "URL secret parameter"
+  | "bearer token"
+  | "secret-bearing JSON field";
+
+export interface StorageLeakFinding {
+  /** Which storage area was scanned. */
+  area: string;
+  /** The key name (or a redacted placeholder if the key itself looks secret). */
+  key: string;
+  /** What kind of secret-like content was found; never the matched value. */
+  reason: StorageLeakReason;
+}
+
+export interface StorageAuditReport {
+  /** Number of keys read (including keys that failed to read). */
+  scannedKeys: number;
+  /** Findings sorted by key and reason; contain no secret values. */
+  findings: StorageLeakFinding[];
+  /** Reads that threw (storage denied, security error). */
+  errors: number;
+  /** True when nothing sensitive was found and no read failed. */
+  clean: boolean;
+}
+
+/** The slice of the Storage API the audit needs. */
+export interface AuditableStorage {
+  readonly length: number;
+  key(index: number): string | null;
+  getItem(key: string): string | null;
+}
+
+const STORAGE_LEAK_RULES: ReadonlyArray<{ reason: StorageLeakReason; pattern: RegExp }> = [
+  { reason: "private key material", pattern: /-----BEGIN [A-Z ]*PRIVATE KEY-----/ },
+  {
+    // Already-redacted placeholders (`[REDACTED]`) are not leaks.
+    reason: "embedded URL credentials",
+    pattern: /\b[a-z][a-z0-9+.-]*:\/\/[^\s/@:]+:(?!\[REDACTED\]@)[^\s/@]+@/i,
+  },
+  {
+    reason: "URL secret parameter",
+    pattern:
+      /[?&](?:token|api_key|apikey|secret|password|auth|bearer|key)=(?!\[REDACTED\])([^&\s#]+)/i,
+  },
+  { reason: "bearer token", pattern: /\bBearer\s+[A-Za-z0-9_.-]{8,}/i },
+  {
+    reason: "secret-bearing JSON field",
+    pattern:
+      /"(?:secretKey|privateKey|secret_seed|mnemonic|seedPhrase|password|apiKey|api_key|token)"\s*:\s*"(?!\[REDACTED\]")([^"]+)"/i,
+  },
+];
+
+/** Values longer than this are scanned in full but not copied; audit is read-only. */
+const STORAGE_AUDIT_MAX_VALUE_CHARS = 2_000_000;
+
+/**
+ * Classify secret-like content in one stored value without returning it.
+ *
+ * Pure and deterministic: the same value produces the same list of reasons.
+ * The matched text never appears in the result, so the report can be shown or
+ * logged safely.
+ */
+export function findStorageValueLeaks(value: string): StorageLeakReason[] {
+  if (typeof value !== "string" || value.length === 0) return [];
+  const scanned =
+    value.length > STORAGE_AUDIT_MAX_VALUE_CHARS
+      ? value.slice(0, STORAGE_AUDIT_MAX_VALUE_CHARS)
+      : value;
+  const reasons: StorageLeakReason[] = [];
+  if (findSecretKeyInText(scanned) !== null) reasons.push("Stellar secret seed");
+  for (const rule of STORAGE_LEAK_RULES) {
+    if (rule.pattern.test(scanned) && !reasons.includes(rule.reason)) {
+      reasons.push(rule.reason);
+    }
+  }
+  return reasons;
+}
+
+/** True when a key name itself would leak if printed; replace it in that case. */
+function safeStorageKeyLabel(key: string): string {
+  if (findSecretKeyInText(key) !== null || key.length > 160) return "[redacted-key]";
+  return key;
+}
+
+/**
+ * Audit one browser storage area for secret-like values.
+ *
+ * Iterates every key, catches storage access errors (they are counted, never
+ * thrown), and reports only key labels and reason categories. No stored value
+ * is returned, logged or copied into the report. Callers can pass
+ * `window.localStorage` or `window.sessionStorage`; in non-browser environments
+ * pass `null` and the audit reports a clean empty scan.
+ */
+export function auditBrowserStorage(
+  storage: AuditableStorage | null | undefined,
+  area = "localStorage",
+): StorageAuditReport {
+  const findings: StorageLeakFinding[] = [];
+  let scannedKeys = 0;
+  let errors = 0;
+  if (!storage || typeof storage.length !== "number" || typeof storage.key !== "function") {
+    return { scannedKeys: 0, findings, errors: 0, clean: true };
+  }
+  let length = 0;
+  try {
+    length = Number.isFinite(storage.length) ? Math.max(0, Math.floor(storage.length)) : 0;
+  } catch {
+    return { scannedKeys: 0, findings, errors: 1, clean: false };
+  }
+  for (let index = 0; index < length; index += 1) {
+    let key: string | null = null;
+    let value: string | null = null;
+    try {
+      key = storage.key(index);
+      if (key === null) continue;
+      value = storage.getItem(key);
+    } catch {
+      errors += 1;
+      scannedKeys += 1;
+      continue;
+    }
+    scannedKeys += 1;
+    if (value === null) continue;
+    const reasons = findStorageValueLeaks(String(value));
+    if (reasons.length === 0 && findSecretKeyInText(key) === null) continue;
+    const label = safeStorageKeyLabel(key);
+    if (findSecretKeyInText(key) !== null) {
+      findings.push({ area, key: label, reason: "Stellar secret seed" });
+    }
+    for (const reason of reasons) {
+      findings.push({ area, key: label, reason });
+    }
+  }
+  findings.sort((a, b) => a.key.localeCompare(b.key) || a.reason.localeCompare(b.reason));
+  return {
+    scannedKeys,
+    findings,
+    errors,
+    clean: findings.length === 0 && errors === 0,
+  };
 }

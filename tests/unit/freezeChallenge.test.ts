@@ -94,3 +94,38 @@ test("matching accepts exactly the suffix, trimmed — nothing else", () => {
     "case is significant: a StrKey address is case-sensitive, so lower-cased text is a different string",
   );
 });
+
+test("a negative balance stays below the threshold (no challenge)", () => {
+  // Balances from chain are non-negative; pin that a negative value, if it
+  // ever arrived, compares as below-threshold rather than escalating.
+  assert.equal(requiresFreezeChallenge(-1n), false);
+  assert.equal(requiresFreezeChallenge(-FREEZE_CHALLENGE_THRESHOLD_STROOPS), false);
+});
+
+test("the suffix of a short guard is the whole guard, trimmed", () => {
+  assert.equal(freezeChallengeSuffix("ABC"), "ABC");
+  assert.equal(freezeChallengeSuffix("ABCDEF"), "ABCDEF");
+  assert.equal(freezeChallengeSuffix("ABCDEFG"), "BCDEFG");
+  assert.equal(freezeChallengeSuffix(`  ${GUARD}  `), GUARD.slice(-6));
+});
+
+test("an empty or whitespace-only guard has no suffix and never matches", () => {
+  assert.equal(freezeChallengeSuffix(""), "");
+  assert.equal(freezeChallengeSuffix("   "), "");
+  assert.equal(freezeChallengeMatches("", ""), false);
+  assert.equal(freezeChallengeMatches("ABCDEF", ""), false);
+  assert.equal(freezeChallengeMatches("ABCDEF", "   "), false);
+});
+
+test("matching a short guard requires its full trimmed value", () => {
+  assert.equal(freezeChallengeMatches("ABC", "ABC"), true);
+  assert.equal(freezeChallengeMatches(" ABC ", " ABC "), true);
+  assert.equal(freezeChallengeMatches("abc", "ABC"), false, "case stays significant");
+  assert.equal(freezeChallengeMatches("AB", "ABC"), false);
+});
+
+test("internal whitespace and the full address do not match the suffix", () => {
+  const suffix = GUARD.slice(-6);
+  assert.equal(freezeChallengeMatches(`${suffix.slice(0, 3)} ${suffix.slice(3)}`, GUARD), false);
+  assert.equal(freezeChallengeMatches(GUARD, GUARD), false, "only the suffix, not the address");
+});

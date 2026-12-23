@@ -7,6 +7,41 @@ export type PrivacySubscriber = (masked: boolean) => void;
 export const PRIVACY_MASK_STORAGE_KEY = "privacy-mask";
 
 /**
+ * Read the persisted mask flag from storage, returning `null` when nothing is
+ * stored or storage is unavailable.
+ */
+function readPersistedMask(): boolean | null {
+  if (typeof localStorage === "undefined") return null;
+  try {
+    const saved = localStorage.getItem(PRIVACY_MASK_STORAGE_KEY);
+    if (saved === null) return null;
+    return saved === "true";
+  } catch {
+    return null;
+  }
+}
+
+/** Persist the current mask value to storage, ignoring storage errors. */
+function writePersistedMask(masked: boolean): void {
+  if (typeof localStorage === "undefined") return;
+  try {
+    localStorage.setItem(PRIVACY_MASK_STORAGE_KEY, String(masked));
+  } catch {
+    // Ignore storage exceptions (e.g. private browsing)
+  }
+}
+
+/** Remove any persisted mask value from storage, ignoring storage errors. */
+function removePersistedMask(): void {
+  if (typeof localStorage === "undefined") return;
+  try {
+    localStorage.removeItem(PRIVACY_MASK_STORAGE_KEY);
+  } catch {
+    // Ignore
+  }
+}
+
+/**
  * In-memory privacy preference store (issue #383).
  *
  * Masks presentation text (balances and long public identifiers) on screen
@@ -22,16 +57,10 @@ class PrivacyStore {
   private subscribers = new Set<PrivacySubscriber>();
 
   constructor() {
-    if (typeof localStorage !== "undefined") {
-      try {
-        const saved = localStorage.getItem(PRIVACY_MASK_STORAGE_KEY);
-        if (saved !== null) {
-          this.masked = saved === "true";
-          this.persist = true;
-        }
-      } catch {
-        // Ignore storage exceptions (e.g. private browsing)
-      }
+    const saved = readPersistedMask();
+    if (saved !== null) {
+      this.masked = saved;
+      this.persist = true;
     }
   }
 
@@ -48,18 +77,10 @@ class PrivacyStore {
     if (persist !== undefined) {
       this.persist = persist;
     }
-    if (this.persist && typeof localStorage !== "undefined") {
-      try {
-        localStorage.setItem(PRIVACY_MASK_STORAGE_KEY, String(this.masked));
-      } catch {
-        // Ignore
-      }
-    } else if (!this.persist && typeof localStorage !== "undefined") {
-      try {
-        localStorage.removeItem(PRIVACY_MASK_STORAGE_KEY);
-      } catch {
-        // Ignore
-      }
+    if (this.persist) {
+      writePersistedMask(this.masked);
+    } else {
+      removePersistedMask();
     }
     for (const sub of this.subscribers) {
       sub(this.masked);
@@ -72,31 +93,17 @@ class PrivacyStore {
 
   setPersist(persist: boolean): void {
     this.persist = persist;
-    if (persist && typeof localStorage !== "undefined") {
-      try {
-        localStorage.setItem(PRIVACY_MASK_STORAGE_KEY, String(this.masked));
-      } catch {
-        // Ignore
-      }
-    } else if (!persist && typeof localStorage !== "undefined") {
-      try {
-        localStorage.removeItem(PRIVACY_MASK_STORAGE_KEY);
-      } catch {
-        // Ignore
-      }
+    if (persist) {
+      writePersistedMask(this.masked);
+    } else {
+      removePersistedMask();
     }
   }
 
   resetForTesting(): void {
     this.masked = false;
     this.persist = false;
-    if (typeof localStorage !== "undefined") {
-      try {
-        localStorage.removeItem(PRIVACY_MASK_STORAGE_KEY);
-      } catch {
-        // Ignore
-      }
-    }
+    removePersistedMask();
     for (const sub of this.subscribers) {
       sub(this.masked);
     }

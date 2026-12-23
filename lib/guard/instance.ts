@@ -21,6 +21,7 @@ import {
   writeStoredValue,
 } from "./versionedStorage.ts";
 
+/** Saved or build-seeded metadata identifying one Stellar Agent Guard contract. */
 export interface GuardInstance {
   guard: string;
   label: string;
@@ -39,15 +40,15 @@ export interface GuardInstance {
  */
 export const KNOWN_INSTANCE_ADDED_AT = "1970-01-01T00:00:00.000Z";
 
+const PHASE2_GUARD_ADDRESS = "CAPADGEK457RHKN4RYVUMDJTFHDSG7R5HREQONKLYK7MFKC5WFENPP44";
+const DEFAULT_ADDED_PROVENANCE = "Added from this browser.";
+const GUARD_LABEL_PREFIX_CHARS = 6;
+const GUARD_LABEL_SUFFIX_CHARS = 4;
+const UNKNOWN_ADDED_AT = "1970-01-01T00:00:00.000Z";
+
 /**
- * The guard a local standalone sandbox deployed, when this build was pointed at
- * one through `NEXT_PUBLIC_GUARD_CONTRACT_ID`.
- *
- * Without it a sandbox build would open on Phase 1's testnet address, which does
- * not exist on a local network, and the console would report every read as a
- * failure — technically honest, but useless for offline development. The address
- * is still only a *seed*: nothing about it is cached, and every number shown for
- * it is read from the local chain.
+ * Build a seed entry for a local standalone sandbox guard when configured via
+ * `NEXT_PUBLIC_GUARD_CONTRACT_ID`.
  */
 function sandboxInstance(): GuardInstance | null {
   const guard = process.env.NEXT_PUBLIC_GUARD_CONTRACT_ID?.trim();
@@ -63,7 +64,7 @@ function sandboxInstance(): GuardInstance | null {
 
 const SANDBOX_INSTANCE = sandboxInstance();
 
-/** The two addresses the earlier phases proved, offered as starting points. */
+/** The build-seeded guard addresses offered as starting points on first load. */
 export const KNOWN_INSTANCES: readonly GuardInstance[] = [
   ...(SANDBOX_INSTANCE ? [SANDBOX_INSTANCE] : []),
   {
@@ -75,7 +76,7 @@ export const KNOWN_INSTANCES: readonly GuardInstance[] = [
       "Phase 1's live instance. Frozen by its own dead-man switch — kept as evidence and deliberately never touched.",
   },
   {
-    guard: "CAPADGEK457RHKN4RYVUMDJTFHDSG7R5HREQONKLYK7MFKC5WFENPP44",
+    guard: PHASE2_GUARD_ADDRESS,
     label: "Phase 2 guard",
     network: NETWORK.name,
     addedAt: KNOWN_INSTANCE_ADDED_AT,
@@ -83,13 +84,23 @@ export const KNOWN_INSTANCES: readonly GuardInstance[] = [
   },
 ] as const;
 
-/** The versioned storage key: one saved-guard list per network. */
+/** Storage key prefix for per-network saved-guard lists (version 2). */
 export const INSTANCE_STORAGE_PREFIX = "stellar-agent-guard-dashboard.instances.v2";
-export const INSTANCE_REGISTRY_SCHEMA = "stellar-agent-guard/instance-registry";
-export const INSTANCE_REGISTRY_VERSION = 2;
-const UNKNOWN_ADDED_AT = "1970-01-01T00:00:00.000Z";
 
-/** The namespaced storage key for a network's saved-guard list. */
+/** Schema identifier written inside versioned instance-registry storage envelopes. */
+export const INSTANCE_REGISTRY_SCHEMA = "stellar-agent-guard/instance-registry";
+
+/** Current envelope version for the saved-guard registry. */
+export const INSTANCE_REGISTRY_VERSION = 2;
+
+/**
+ * Derive the per-network storage key for a saved-guard list.
+ *
+ * @param network - Public network name (e.g. `"testnet"` or `"mainnet"`).
+ * @returns Namespaced `localStorage` key for that network.
+ * @example
+ * instanceStorageKey("testnet"); // "stellar-agent-guard-dashboard.instances.v2.testnet"
+ */
 export function instanceStorageKey(network: string): string {
   return `${INSTANCE_STORAGE_PREFIX}.${network}`;
 }
@@ -113,12 +124,18 @@ export interface StorageLike {
   removeItem?(key: string): void;
 }
 
+/** Optional overrides specifying which network bucket and storage backend to read or write. */
 export interface InstanceLoadOptions {
   /** Which network's bucket to read. Defaults to this build's network. */
   network?: string;
   /** Injected storage; defaults to `localStorage`, `null` on the server. */
   storage?: StorageLike | null;
 }
+
+const REGISTRY_MIGRATIONS: Readonly<Record<number, (value: unknown) => unknown>> = {
+  0: (value) => value,
+  1: (value) => value,
+};
 
 function defaultStorage(): StorageLike | null {
   if (typeof window === "undefined") return null;
@@ -137,23 +154,32 @@ function resolve(options?: InstanceLoadOptions): { network: string; storage: Sto
 }
 
 /**
- * A stable, readable default label for an address with no operator label.
- * Kept local so the registry module has no React dependency.
+ * Generate a stable, readable default label for a guard address without an operator label.
+ *
+ * @param guard - Soroban `C…` contract address.
+ * @returns Abbreviated display label in the form `"Guard Cxxxxx…xxxx"`.
+ * @example
+ * defaultGuardLabel("CAPADGEK457RHKN4RYVUMDJTFHDSG7R5HREQONKLYK7MFKC5WFENPP44");
+ * // "Guard CAPADG…PP44"
  */
 export function defaultGuardLabel(guard: string): string {
-  return `Guard ${guard.slice(0, 6)}…${guard.slice(-4)}`;
+  return `Guard ${guard.slice(0, GUARD_LABEL_PREFIX_CHARS)}…${guard.slice(-GUARD_LABEL_SUFFIX_CHARS)}`;
 }
 
 /**
- * The guard selected on a first visit: the first build-known instance. Living
- * here rather than in a component is deliberate — the default address is a
- * registry concern, so a consumer can never hardcode it.
+ * Return the default guard instance selected on a first visit.
+ *
+ * @returns The first entry in `KNOWN_INSTANCES`.
  */
 export function defaultInstance(): GuardInstance {
   return KNOWN_INSTANCES[0]!;
 }
 
-/** The address of `defaultInstance()`, for callers that only need the string. */
+/**
+ * Return the contract address of the default guard instance.
+ *
+ * @returns The `guard` address of `defaultInstance()`.
+ */
 export function defaultGuard(): string {
   return KNOWN_INSTANCES[0]!.guard;
 }
@@ -176,24 +202,27 @@ function asInstance(value: unknown, network: string): GuardInstance | null {
     provenance:
       typeof entry.provenance === "string" && entry.provenance !== ""
         ? entry.provenance
-        : "Added from this browser.",
+        : DEFAULT_ADDED_PROVENANCE,
   };
 }
 
-function parseList(raw: string, network: string) {
-  const decoded = decodeVersionedRecord({
+function decodeRegistryEnvelope(raw: string) {
+  return decodeVersionedRecord({
     raw,
     schema: INSTANCE_REGISTRY_SCHEMA,
     version: INSTANCE_REGISTRY_VERSION,
-    migrations: { 0: (value) => value, 1: (value) => value },
+    migrations: REGISTRY_MIGRATIONS,
     validate: (value): value is unknown[] => Array.isArray(value),
   });
+}
+
+function parseList(raw: string, network: string) {
+  const decoded = decodeRegistryEnvelope(raw);
   if (!decoded.ok) return decoded;
-  const parsed = decoded.value;
   const seen = new Set<string>();
   const out: GuardInstance[] = [];
   let migrationSafe = true;
-  for (const entry of parsed) {
+  for (const entry of decoded.value) {
     const instance = asInstance(entry, network);
     if (!instance) {
       migrationSafe = false;
@@ -250,6 +279,18 @@ function writeNamespaced(
   ).ok;
 }
 
+function tryWriteNamespaced(
+  network: string,
+  storage: StorageLike | null,
+  instances: GuardInstance[],
+): boolean {
+  try {
+    return writeNamespaced(network, storage, instances);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Adopt the version-1 list into this build's network bucket, once.
  *
@@ -269,13 +310,7 @@ function migrateLegacy(storage: StorageLike | null): void {
     return;
   }
   if (raw === null) return;
-  const parsed = decodeVersionedRecord({
-    raw,
-    schema: INSTANCE_REGISTRY_SCHEMA,
-    version: INSTANCE_REGISTRY_VERSION,
-    migrations: { 0: (value) => value, 1: (value) => value },
-    validate: (value): value is unknown[] => Array.isArray(value),
-  });
+  const parsed = decodeRegistryEnvelope(raw);
   if (!parsed.ok) return;
   const legacy = parseList(JSON.stringify(parsed.value), NETWORK.name);
   if (!legacy.ok || !legacy.migrationSafe || legacy.value.length === 0) return;
@@ -297,7 +332,15 @@ function readStored(network: string, storage: StorageLike | null): GuardInstance
   return migrated.kind === "valid" ? migrated.instances : [];
 }
 
-/** Instances the operator has added, plus the known ones, de-duplicated by address. */
+/**
+ * Load all guard instances for the target network (operator-saved first, then
+ * build-seeded `KNOWN_INSTANCES`), de-duplicated by contract address.
+ *
+ * @param options - Optional network and storage overrides.
+ * @returns Combined, de-duplicated array of `GuardInstance` entries.
+ * @example
+ * const instances = loadInstances({ network: "testnet" });
+ */
 export function loadInstances(options?: InstanceLoadOptions): GuardInstance[] {
   const { network, storage } = resolve(options);
   const seen = new Set<string>();
@@ -321,22 +364,43 @@ function loadSaved(options?: InstanceLoadOptions): {
   return { network, storage, saved: readStored(network, storage) };
 }
 
+function commitSavedAndReload(
+  network: string,
+  storage: StorageLike | null,
+  saved: GuardInstance[],
+): GuardInstance[] {
+  writeNamespaced(network, storage, saved);
+  return loadInstances({ network, storage });
+}
+
 /**
- * The operator-saved entries only (no known instances), for callers that need
- * what is *stored* rather than what the selector shows — a backup of the
- * registry taken before a bulk cleanup, for instance. A build-seeded instance
- * the operator renamed is present as a saved shadow, which is exactly what is
- * on disk and exactly what a restore has to put back.
+ * Load only the operator-saved entries (excluding `KNOWN_INSTANCES`) from storage.
+ *
+ * Used when taking backups before bulk cleanup. Build-seeded instances that were
+ * renamed appear as saved shadow records.
+ *
+ * @param options - Optional network and storage overrides.
+ * @returns Persisted `GuardInstance` entries stored for the selected network.
+ * @example
+ * const saved = loadSavedInstances({ network: "testnet" });
  */
 export function loadSavedInstances(options?: InstanceLoadOptions): GuardInstance[] {
   return loadSaved(options).saved;
 }
 
 /**
- * Remember an instance the operator added so it survives a reload.
+ * Persist an operator-added guard instance (or update its label if already saved)
+ * and return the resulting combined instance list.
  *
- * Returns the combined list (known + saved) that resulted, so the caller can set
- * state from the single source of truth without a second read.
+ * Build-seeded instances in `KNOWN_INSTANCES` are ignored here because adding
+ * does not overwrite constants; use `renameInstance` to create a shadow label.
+ *
+ * @param guard - Soroban contract address to remember.
+ * @param label - Operator display label (falls back to `defaultGuardLabel` when blank).
+ * @param options - Optional network and storage overrides.
+ * @returns Updated combined list of known and saved guard instances.
+ * @example
+ * const list = rememberInstance("CBLQLJAG72M4XQRJMQHSKYIFVHQD7LNTNOQH2GRMCMBWMSLBSLTGTJC7", "Treasury");
  */
 export function rememberInstance(
   guard: string,
@@ -345,7 +409,7 @@ export function rememberInstance(
 ): GuardInstance[] {
   const trimmed = guard.trim();
   const { network, storage, saved } = loadSaved(options);
-  if (KNOWN_INSTANCES.some((instance) => instance.guard === trimmed)) {
+  if (isKnownInstance(trimmed)) {
     return loadInstances({ network, storage });
   }
   const labelText = label.trim() === "" ? defaultGuardLabel(trimmed) : label.trim();
@@ -358,19 +422,24 @@ export function rememberInstance(
       label: labelText,
       network,
       addedAt: new Date().toISOString(),
-      provenance: "Added from this browser.",
+      provenance: DEFAULT_ADDED_PROVENANCE,
     });
   }
-  writeNamespaced(network, storage, saved.slice(-INSTANCE_LIMIT));
-  return loadInstances({ network, storage });
+  return commitSavedAndReload(network, storage, saved.slice(-INSTANCE_LIMIT));
 }
 
 /**
- * Rename a saved instance.
+ * Rename a saved or build-seeded guard instance and persist the change.
  *
- * A known (build-seeded) instance cannot be edited in place, so renaming one
- * writes a saved shadow that takes precedence on load; removing that shadow would
- * restore the build's own label. A blank label is ignored rather than wiping it.
+ * Renaming a build-seeded instance writes a saved shadow entry that takes
+ * precedence on load; blank labels are ignored without modifying storage.
+ *
+ * @param guard - Soroban contract address of the instance to rename.
+ * @param label - New display label (ignored when blank after trimming).
+ * @param options - Optional network and storage overrides.
+ * @returns Updated combined list of known and saved guard instances.
+ * @example
+ * renameInstance("CBLQLJAG72M4XQRJMQHSKYIFVHQD7LNTNOQH2GRMCMBWMSLBSLTGTJC7", "Vault");
  */
 export function renameInstance(
   guard: string,
@@ -393,23 +462,29 @@ export function renameInstance(
       provenance: `Renamed from this browser. ${known.provenance}`,
     });
   }
-  writeNamespaced(network, storage, saved.slice(-INSTANCE_LIMIT));
-  return loadInstances({ network, storage });
+  return commitSavedAndReload(network, storage, saved.slice(-INSTANCE_LIMIT));
 }
 
 /**
- * Remove an operator-saved instance. Removing a build-seeded instance is a
- * no-op: the known addresses are constants, not state, and cannot be deleted.
+ * Remove one operator-saved guard instance from storage.
+ *
+ * Removing a build-seeded instance without a saved shadow is a no-op because
+ * `KNOWN_INSTANCES` are build constants.
+ *
+ * @param guard - Soroban contract address to remove from saved storage.
+ * @param options - Optional network and storage overrides.
+ * @returns Updated combined list of known and saved guard instances.
+ * @example
+ * removeInstance("CBLQLJAG72M4XQRJMQHSKYIFVHQD7LNTNOQH2GRMCMBWMSLBSLTGTJC7");
  */
 export function removeInstance(guard: string, options?: InstanceLoadOptions): GuardInstance[] {
   const trimmed = guard.trim();
   const { network, storage, saved } = loadSaved(options);
-  writeNamespaced(
+  return commitSavedAndReload(
     network,
     storage,
     saved.filter((instance) => instance.guard !== trimmed),
   );
-  return loadInstances({ network, storage });
 }
 
 /** What one bulk write did, or failed to do, to the saved list. */
@@ -422,30 +497,34 @@ export interface BulkRemovalResult {
   instances: GuardInstance[];
 }
 
-/**
- * Remove several operator-saved instances in one write (issue #302).
- *
- * One write rather than a loop of single removals: a bulk cleanup must land
- * whole or not at all, so the stored list is never left half-edited by a
- * failure partway through. Addresses are trimmed, de-duplicated, and a
- * build-seeded address is never a candidate — those are constants, not state,
- * so a selection that contains them is narrowed rather than obeyed.
- *
- * A storage failure is reported as `ok: false` with the list untouched; it
- * never throws, because a full disk is a reason to tell the operator, not a
- * reason to lose the exception.
- */
-export function removeInstances(
-  guards: readonly string[],
-  options?: InstanceLoadOptions,
-): BulkRemovalResult {
-  const { network, storage, saved } = loadSaved(options);
+function collectRemovalTargets(guards: readonly string[]): Set<string> {
   const targets = new Set<string>();
   for (const candidate of guards) {
     const trimmed = candidate.trim();
     if (trimmed === "" || isKnownInstance(trimmed)) continue;
     targets.add(trimmed);
   }
+  return targets;
+}
+
+/**
+ * Remove several operator-saved instances in one atomic storage write (issue #302).
+ *
+ * Trims and de-duplicates addresses, skips build-seeded constants, and reports
+ * storage write failures as `{ ok: false }` without throwing.
+ *
+ * @param guards - Contract addresses selected for removal.
+ * @param options - Optional network and storage overrides.
+ * @returns Outcome object containing `ok`, the removed addresses, and current instances.
+ * @example
+ * const result = removeInstances([guardA, guardB]);
+ */
+export function removeInstances(
+  guards: readonly string[],
+  options?: InstanceLoadOptions,
+): BulkRemovalResult {
+  const { network, storage, saved } = loadSaved(options);
+  const targets = collectRemovalTargets(guards);
   const removed = saved
     .filter((instance) => targets.has(instance.guard))
     .map((instance) => instance.guard);
@@ -455,13 +534,7 @@ export function removeInstances(
     return { ok: true, removed: [], instances: loadInstances({ network, storage }) };
   }
   const remaining = saved.filter((instance) => !targets.has(instance.guard));
-  let ok = false;
-  try {
-    ok = writeNamespaced(network, storage, remaining);
-  } catch {
-    ok = false;
-  }
-  if (!ok) {
+  if (!tryWriteNamespaced(network, storage, remaining)) {
     return { ok: false, removed: [], instances: loadInstances({ network, storage }) };
   }
   return { ok: true, removed, instances: loadInstances({ network, storage }) };
@@ -477,22 +550,11 @@ export interface RegistryRestoreResult {
   instances: GuardInstance[];
 }
 
-/**
- * Put a previously captured saved list back (issue #302).
- *
- * This is the one-step undo behind a bulk cleanup, so it *merges* the captured
- * entries into what is stored now rather than replacing it: everything the
- * cleanup removed comes back, and anything added since the backup was taken
- * survives the restore. Entries for another network, malformed addresses and
- * duplicates are dropped, and the list is capped like any other write.
- *
- * As with removal, a storage failure is reported rather than thrown.
- */
-export function restoreInstances(
+function mergeRestoredInstances(
   entries: readonly GuardInstance[],
-  options?: InstanceLoadOptions,
-): RegistryRestoreResult {
-  const { network, storage, saved } = loadSaved(options);
+  saved: readonly GuardInstance[],
+  network: string,
+): GuardInstance[] {
   const merged: GuardInstance[] = [];
   const seen = new Set<string>();
   for (const instance of [...entries, ...saved]) {
@@ -502,30 +564,66 @@ export function restoreInstances(
     seen.add(instance.guard);
     merged.push({ ...instance, network });
   }
-  let ok = false;
-  try {
-    ok = writeNamespaced(network, storage, merged.slice(0, INSTANCE_LIMIT));
-  } catch {
-    ok = false;
-  }
-  if (!ok) {
+  return merged;
+}
+
+/**
+ * Merge a previously captured list of saved instances back into storage (issue #302).
+ *
+ * Keeps entries added after the capture, drops foreign-network or malformed
+ * addresses, caps the result at `INSTANCE_LIMIT`, and reports write failures
+ * without throwing.
+ *
+ * @param entries - Captured `GuardInstance` records to restore.
+ * @param options - Optional network and storage overrides.
+ * @returns Outcome object containing `ok`, count of restored entries, and current instances.
+ * @example
+ * const result = restoreInstances(backup.entries, { network: backup.network });
+ */
+export function restoreInstances(
+  entries: readonly GuardInstance[],
+  options?: InstanceLoadOptions,
+): RegistryRestoreResult {
+  const { network, storage, saved } = loadSaved(options);
+  const merged = mergeRestoredInstances(entries, saved, network);
+  if (!tryWriteNamespaced(network, storage, merged.slice(0, INSTANCE_LIMIT))) {
     return { ok: false, restored: 0, instances: loadInstances({ network, storage }) };
   }
   const restored = merged.length - saved.length;
   return { ok: true, restored, instances: loadInstances({ network, storage }) };
 }
 
-/** True when the address is one of the build-seeded instances and cannot be deleted. */
+/**
+ * Check whether an address belongs to the build-seeded `KNOWN_INSTANCES` list.
+ *
+ * @param guard - Soroban contract address to check.
+ * @returns `true` if `guard` matches a build-seeded instance.
+ */
 export function isKnownInstance(guard: string): boolean {
   return KNOWN_INSTANCES.some((instance) => instance.guard === guard);
 }
 
-/** The saved entry for an address, or `null` when it is not saved. */
+/**
+ * Look up a guard instance by address across saved and build-seeded entries.
+ *
+ * @param guard - Soroban contract address to find.
+ * @param options - Optional network and storage overrides.
+ * @returns Matching `GuardInstance`, or `null` if not present.
+ */
 export function findInstance(guard: string, options?: InstanceLoadOptions): GuardInstance | null {
   return loadInstances(options).find((instance) => instance.guard === guard) ?? null;
 }
 
-/** A `C…` contract address, checked without pulling in the SDK. */
+/**
+ * Check whether a string matches the syntactic shape of a Soroban `C…` contract address.
+ *
+ * Performs a lightweight regex check without pulling in the full Stellar SDK.
+ *
+ * @param value - Candidate address text (surrounding whitespace is trimmed).
+ * @returns `true` when the trimmed string is `C` followed by 55 base32 characters.
+ * @example
+ * looksLikeContractAddress("CAPADGEK457RHKN4RYVUMDJTFHDSG7R5HREQONKLYK7MFKC5WFENPP44"); // true
+ */
 export function looksLikeContractAddress(value: string): boolean {
   return /^C[A-Z2-7]{55}$/.test(value.trim());
 }

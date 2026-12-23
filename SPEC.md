@@ -196,6 +196,21 @@ Details that are load-bearing rather than incidental:
   (`describeRejectedResult`) so the host's own reason is shown instead of a bare "trapped".
 - **Refusals have no hash by construction.** A refused call was never broadcast, so the console says
   so explicitly rather than showing a blank where a transaction hash would go.
+- **The operator confirms the transaction, not the panel's copy of it.** Before the first simulation
+  the pipeline re-reads operation, guard contract, network and signing admin out of the built envelope
+  (`contextFromTransaction`) and refuses the write if the summary the operator was shown is missing or
+  no longer matches (`checkPresignAuthorization`, `lib/guard/authorizationSummary.ts`). A summary that
+  is merely what the caller _said_ it is signing would reassure without constraining, so the panel
+  prints the derived reading of the same probe transaction the pipeline goes on to simulate, and a
+  stale or blank one stops at stage `discovery` — no simulation, no prompt, no broadcast (issue #343).
+- **Only reads are retried, and an unanswered broadcast is its own outcome.** The enforced simulation
+  and the inclusion poll are questions to the network, so a throttled or timed-out one is repeated on
+  bounded backoff (`withBackoff`, `safety: "idempotent-read"`). A broadcast is not a question: it is
+  attempted exactly once, and a timeout there becomes `ambiguous` — sent, fate unknown, hash named —
+  because re-sending would not retry the first freeze, it would risk a second one. A declined wallet
+  prompt is a third thing again (`WalletCancellationError`: nothing was signed, nothing was sent, and
+  only the operator can choose to ask again). `failed` is reserved for what the ledger actually said:
+  included, and rejected. (issue #344)
 
 ### What the console can and cannot do as admin
 
@@ -267,7 +282,7 @@ which is a different and much weaker statement. If step 6 fails, the console say
 
 ## 7. Telemetry semantics
 
-Three facts shape the feed, and each is stated in the UI rather than hidden:
+Four facts shape the feed, and each is stated in the UI rather than hidden:
 
 1. **Soroban has no push stream.** "Real time" here means cursor-based `getEvents` polling. The cursor
    is carried forward rather than re-derived from a ledger number, because re-scanning from a ledger
@@ -279,6 +294,22 @@ Three facts shape the feed, and each is stated in the UI rather than hidden:
    enforced simulation's diagnostics and labelled `diagnostic`.
 
 3. **Tailing N guards costs N poll loops.** The SDK's telemetry listener is single-guard (`getEvents` is filtered per contract), so a simultaneous tail is a fan-out of listener instances. The feed therefore supervises at most `FEED_GUARD_CAP` (5) guards at a time; registry entries beyond the cap are named as **not tailed** rather than dropped silently, and the poll load is documented as scaling with the number watched. Listener instances are reconciled (added/removed/stopped) on every registry change, so churn leaves exactly one listener per watched guard and no leak.
+
+4. **A decoded label is not a value the event carried.** A row mixes three kinds of field, and the
+   distinction is an authority question, not a formatting one: `ledger`, `ledgerClosedAt`,
+   `transactionHash` and the retained event XDR were said by the chain, while `kind`, `decision`,
+   `decision.reason` and `contractId` were _concluded_ by `stellar-agent-guard-sdk` from the topic
+   symbols (`interpret()`, `decodeAuthDecision()`), and `observedAt` was stamped by this tab's clock.
+   Every row therefore reports its origin per field — `decoded by stellar-agent-guard-sdk 0.1.1 · 4 raw
+· 5 decoded · 0 unknown` — counted in [`lib/guard/decodeProvenance.ts`](./lib/guard/decodeProvenance.ts).
+   The rule that makes the count worth having is that a **placeholder is never `decoded`**: the SDK's
+   `?`, `unknown contract`, `Unrecognised guard reason: …` and `unknown_reason_<code>` strings read like
+   answers, so a refusal whose reason symbol is missing is reported as an unknown and rendered as
+   `reason unknown` rather than as `blocked`. A field is only counted when the row displays it, which is
+   what keeps an _allowed_ decision (whose reason the contract normalises to `null`) from claiming a gap
+   it does not have. The decoder's version is a literal pinned in test against the installed package's
+   manifest, because the SDK publishes no runtime version and its `exports` map hides its own
+   `package.json` from a browser bundle.
 
 An empty feed is therefore **not** evidence that nothing was refused on chain, and the panel says so. Nor is it evidence that _every_ registered guard was watched — when the cap is in force, the panel says which guards are outside it.
 
@@ -292,24 +323,27 @@ value _derived_ from the chain may be stale for at most one poll; a value _store
 be presented as though it were chain state. Every state item the console holds is classified here,
 with its source, its refresh trigger, and whether it is allowed to be wrong.
 
-| State                                                | Source                                                                                          | Refresh trigger                                              | May it lie (stale)?                                                                                          |
-| ---------------------------------------------------- | ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------ |
-| `status()` — freeze flags, heartbeat, dead-man state | chain (read-only `simulateTransaction`)                                                         | mount + poll; re-read after every freeze/unfreeze            | no — a failed read renders an error, never a stale value                                                     |
-| `policy()`                                           | chain (`simulateTransaction`)                                                                   | mount + poll; re-read after `set_policy`/`revoke_policy`     | no                                                                                                           |
-| Rolling spend window                                 | chain (`getLedgerEntries` on `DataKey::Window`)                                                 | mount + poll                                                 | no                                                                                                           |
-| Balance                                              | chain (SAC `balance` via simulation)                                                            | mount + poll                                                 | no                                                                                                           |
-| Artifact identity / verification                     | chain (`getContractInstance` + `getContractWasmByContractId`) + local hash                      | on demand, before deploy and in the integrity inspector      | no — a mismatch aborts the deploy                                                                            |
-| Telemetry events                                     | chain (`getEvents`, cursor-based)                                                               | continuous polling; cursor carried forward, never re-derived | no — an empty or gapped page is labelled, not smoothed over                                                  |
-| Registered guard instances (the fleet)               | **`localStorage`** (`stellar-agent-guard-dashboard.instances.v2.<network>`)                     | user action (add/remove/select)                              | yes, by design — it is an address list, not chain state; every row's live numbers are re-read from the chain |
-| Policy form draft                                    | component-local until submit                                                                    | user input                                                   | yes, while editing — never treated as installed until the chain re-read confirms it                          |
-| Address book                                         | **`localStorage`** (`…addressBook.v1`)                                                          | user action                                                  | yes — convenience data, carries no fund authority                                                            |
-| Operator marks on feed rows                          | **`localStorage`** (`…scoped.v1.eventMarks.<network>.<guard>`)                                  | user action (bookmark, note)                                 | yes — the mark is this browser's annotation of a row, never a fact about the guard; it is never exported     |
-| Transaction history                                  | **`localStorage`** (`…txHistory.v1`)                                                            | after each submission                                        | yes — it records what this browser submitted; the chain is authoritative                                     |
-| Layout / theme / alert / idle preferences            | **`localStorage`** (`…layout.v1`, `…namedLayouts.v1`, `theme`, `…idleTimeout.v1`, `…alerts.v1`) | user action                                                  | yes — presentation only                                                                                      |
-| Wallet-provider preference                           | **`localStorage`** (`…walletProvider.v1`)                                                       | user action (connector pick)                                 | yes — convenience, carries no authority                                                                      |
-| Multisig approval evaluation                         | pasted envelope is component-local; signer weights/thresholds are read live from Horizon        | on paste / on demand                                         | n/a for the pasted envelope; the account's signers are re-read, not cached                                   |
-| Tab-sync envelope                                    | **`localStorage`** (`…tab-sync.v1`) when `BroadcastChannel` is unavailable                      | transient                                                    | n/a — a transport, not state; receiving tabs re-read the chain (§7)                                          |
-| Active tab / route / modal-open flags                | component-local                                                                                 | user action                                                  | n/a                                                                                                          |
+| State                                                   | Source                                                                                                                                                                                                             | Refresh trigger                                              | May it lie (stale)?                                                                                                                                                                                                                                                          |
+| ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `status()` — freeze flags, heartbeat, dead-man state    | chain (read-only `simulateTransaction`)                                                                                                                                                                            | mount + poll; re-read after every freeze/unfreeze            | no — a failed read renders an error, never a stale value                                                                                                                                                                                                                     |
+| `policy()`                                              | chain (`simulateTransaction`)                                                                                                                                                                                      | mount + poll; re-read after `set_policy`/`revoke_policy`     | no                                                                                                                                                                                                                                                                           |
+| Rolling spend window                                    | chain (`getLedgerEntries` on `DataKey::Window`)                                                                                                                                                                    | mount + poll                                                 | no                                                                                                                                                                                                                                                                           |
+| Balance                                                 | chain (SAC `balance` via simulation)                                                                                                                                                                               | mount + poll                                                 | no                                                                                                                                                                                                                                                                           |
+| Artifact identity / verification                        | chain (`getContractInstance` + `getContractWasmByContractId`) + local hash                                                                                                                                         | on demand, before deploy and in the integrity inspector      | no — a mismatch aborts the deploy                                                                                                                                                                                                                                            |
+| Telemetry events                                        | chain (`getEvents`, cursor-based)                                                                                                                                                                                  | continuous polling; cursor carried forward, never re-derived | no — an empty or gapped page is labelled, not smoothed over                                                                                                                                                                                                                  |
+| Registered guard instances (the fleet)                  | **`localStorage`** (`stellar-agent-guard-dashboard.instances.v2.<network>`)                                                                                                                                        | user action (add/remove/select)                              | yes, by design — it is an address list, not chain state; every row's live numbers are re-read from the chain                                                                                                                                                                 |
+| Policy form draft                                       | component-local until submit                                                                                                                                                                                       | user input                                                   | yes, while editing — never treated as installed until the chain re-read confirms it                                                                                                                                                                                          |
+| Address book                                            | **`localStorage`** (`…addressBook.v1`)                                                                                                                                                                             | user action                                                  | yes — convenience data, carries no fund authority                                                                                                                                                                                                                            |
+| Operator marks on feed rows                             | **`localStorage`** (`…scoped.v1.eventMarks.<network>.<guard>`)                                                                                                                                                     | user action (bookmark, note)                                 | yes — the mark is this browser's annotation of a row, never a fact about the guard; it is never exported                                                                                                                                                                     |
+| Transaction history                                     | **`localStorage`** (`…txHistory.v1`)                                                                                                                                                                               | after each submission                                        | yes — it records what this browser submitted; the chain is authoritative                                                                                                                                                                                                     |
+| Layout / theme / alert / idle preferences               | **`localStorage`** (`…layout.v1`, `…namedLayouts.v1`, `…fleet-view.v1`, `…fleet-columns.v1`, `theme`, `sidebar-collapsed`, `display-density`, `privacy-mask`, `…setup-wizard.v1`, `…idleTimeout.v1`, `…alerts.v1`) | user action                                                  | yes — presentation and _this tab's_ alert gating; it cannot change what the chain says                                                                                                                                                                                       |
+| Alert de-duplication identities                         | **`localStorage`** (`…alertDedupe.v1`)                                                                                                                                                                             | alert events in this tab                                     | yes — bounded local bookkeeping so the same row does not alert twice; never chain state                                                                                                                                                                                      |
+| Fleet tags and local display names                      | **`localStorage`** (`…fleet-tags.v1`, `…fleet-display-names.v1`)                                                                                                                                                   | user action                                                  | yes — operator annotations only; they never change contract state or signed payloads                                                                                                                                                                                         |
+| Webhook destination, event selection and signing secret | **`localStorage`** (`…webhooks.v1`)                                                                                                                                                                                | user action (settings panel)                                 | yes — local delivery preference; the URL is validated as a public HTTPS host with no credentials or secret query parameters; the optional HMAC signing secret lives only in this browser record and is never logged, echoed or sent anywhere except as the request signature |
+| Wallet-provider preference                              | **`localStorage`** (`…walletProvider.v1`)                                                                                                                                                                          | user action (connector pick)                                 | yes — convenience, carries no authority                                                                                                                                                                                                                                      |
+| Multisig approval evaluation                            | pasted envelope is component-local; signer weights/thresholds are read live from Horizon                                                                                                                           | on paste / on demand                                         | n/a for the pasted envelope; the account's signers are re-read, not cached                                                                                                                                                                                                   |
+| Tab-sync envelope                                       | **`localStorage`** (`…tab-sync.v1`) when `BroadcastChannel` is unavailable                                                                                                                                         | transient                                                    | n/a — a transport, not state; receiving tabs re-read the chain (§7)                                                                                                                                                                                                          |
+| Active tab / route / modal-open flags                   | component-local                                                                                                                                                                                                    | user action                                                  | n/a                                                                                                                                                                                                                                                                          |
 
 The rule that makes the table enforceable: **a `localStorage` value may only be an input to a chain
 read, never a substitute for one.** The instance registry and the address book supply addresses; the
@@ -324,6 +358,46 @@ webhook surface — each a function of the `GuardEvent`s it is handed — is str
 carrying one. `tests/unit/eventMarks.test.ts` pins that by logging storage reads during export rather
 than by searching the output for a word.
 
+### Alert delivery is a local preference, in four parts
+
+Opt-in alerts sit on top of the feed and are governed by one stored record,
+`stellar-agent-guard-dashboard.alerts.v1`, which holds four independent things — and is the clearest
+case of a stored value being an _input to a decision about noise_, never a substitute for a chain read.
+
+| Part                        | What it decides                                                       | Default                                                 |
+| --------------------------- | --------------------------------------------------------------------- | ------------------------------------------------------- |
+| Channel (`audio`/`desktop`) | whether this tab may chime, and whether it may raise a notification   | both **off** — an alert system must never ambush anyone |
+| Event classes               | which of `blocked` / `frozen` / `policy_revoked` may interrupt at all | all three on; a record with no class list keeps them on |
+| Quiet-hours schedule        | whether the local wall-clock window currently holds noise back        | off, `22:00`–`07:00` in a named IANA zone               |
+| Break-through list          | which classes still alert inside that window                          | `frozen`, `policy_revoked`                              |
+
+Three boundaries hold across all four:
+
+1. **Nothing here can suppress a decision.** Quiet hours and class selection act on this tab's chime and
+   its notifications only. The guard's enforcement, the ledger, and every row in the feed are
+   unaffected, and the panel says so in the same sentence that states the window.
+2. **A held-back alert is not a queued alert.** An event suppressed by class, by quiet hours, or by a
+   denied permission is still recorded as _seen_, so re-enabling the choice never replays the history
+   that accumulated while it was off — the same rule a reload follows, and the reason an absent class
+   list reads as _every class_ rather than as none: a record written before the choice existed belongs to
+   an operator who had alerts on, and an upgrade must not go silent on them.
+3. **A switch is not a claim.** The panel prints the channel's _effective_ state apart from the
+   operator's preference: the browser's permission and the last actual delivery or chime play are
+   reported as what the browser did, and a channel that is on while nothing can fire reads
+   `nothing will alert` with the pill at `off`, never `armed`.
+
+Quiet hours are evaluated on the **local wall clock** rather than a UTC minute count, because "at night"
+is a statement about a zone. The instant is converted with `Intl` in the schedule's own named zone, so
+the daylight-saving cases fall out of the arithmetic instead of needing special handling: on a
+spring-forward day a window covering the skipped hour matches nothing, and on a fall-back day the
+repeated wall time is quiet on both occurrences — the safe reading of a schedule. The panel discloses
+what that choice costs rather than hiding it: the offset actually in force, and, on a transitioning day,
+that the local day is 23 or 25 hours long so the window runs an hour shorter or longer in real time. The
+window is only ever rendered from a ticked clock held in state, never from a clock read during render.
+An unusable stored zone falls back to UTC **and says it has**, and a schedule that cannot be read leaves
+the alert loud; the failure mode this module refuses is a console that goes quiet for a reason it never
+told anyone about (`lib/guard/quietHours.ts`, `tests/unit/quietHours.test.ts`).
+
 ### Browser persistence inventory
 
 The console exposes **Browser data inventory** beside the contract storage explorer. It lists every
@@ -335,7 +409,9 @@ included as well. Registry, address-book, and layout records use explicit schema
 malformed, partial, unknown-future, or unsuccessfully migrated record is left in place for recovery;
 it is never used as a substitute for live chain state. Operator marks share that envelope and the
 per-guard scoped prefix, so the keys are namespaced by network and guard and a removed instance takes
-its filters, drafts and marks with it. Browser storage contains no secret keys.
+its filters, drafts and marks with it. Browser storage contains no wallet secret keys or seeds; the only
+shared secret it may hold is the optional webhook HMAC signing secret in `…webhooks.v1`, which is
+same-origin readable and is treated as a local delivery secret (never a guard or wallet credential).
 
 ### Complete write surface
 
@@ -364,7 +440,9 @@ limits of what was verified, in [`tests/fixtures/README.md`](./tests/fixtures/RE
 Notably **not** claimed: that the browser UI itself was driven end to end. This environment has no
 browser, so the UI is verified by building and serving it, and the on-chain behaviour is verified by
 driving the identical library code headlessly. Files under `lib/guard/` are the tested surface; the
-React components are thin over them and are not covered by automated tests.
+React components are thin over them and have focused DOM-harness tests under `tests/unit/` covering
+their wiring, while the on-chain and SDK-facing behavior is verified headlessly. This is not a claim
+of full browser end-to-end coverage.
 
 ## 10. Architecture Decision Records
 

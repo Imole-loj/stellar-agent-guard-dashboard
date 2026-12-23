@@ -12,7 +12,9 @@ import {
   installSecretKeyGuard,
   isStellarSecretKey,
   raiseSecretKeyAlert,
+  redactDiagnostics,
   sanitizeAddressInput,
+  stripControlCharacters,
   subscribeSecretKeyAlerts,
   validateLabel,
 } from "../../lib/guard/inputSanitizer.ts";
@@ -683,5 +685,170 @@ describe("label policy: guard registry names", () => {
       assert.match(result.error, /U\+200B/);
     }
     assert.equal(touched, 0, "no property of the server was ever read");
+  });
+});
+
+// ── Characterization tests (#730) ───────────────────────────────────────────
+
+describe("stripControlCharacters (#730)", () => {
+  it("strips C0, C1, and format characters while preserving ordinary and international text", () => {
+    assert.equal(stripControlCharacters(""), "");
+    assert.equal(
+      stripControlCharacters("\u0000\u0007\t\n\r\u001Fhello\u007F\u0080\u009F"),
+      "hello",
+    );
+    assert.equal(stripControlCharacters("G\u200BABC\u202EDEF\uFEFF"), "GABCDEF");
+    assert.equal(stripControlCharacters("Équipe 🚀 日本語"), "Équipe 🚀 日本語");
+  });
+});
+
+describe("malicious and edge inputs for sanitizeAddressInput (#730)", () => {
+  it("handles very long strings, injection-style payloads, and control-split seeds", () => {
+    const longSafe = "A".repeat(10_000);
+    assert.equal(sanitizeAddressInput(longSafe), longSafe);
+
+    const longWithSecret = `${"A".repeat(5_000)} ${SECRET} ${"B".repeat(5_000)}`;
+    assert.equal(sanitizeAddressInput(longWithSecret), "");
+
+    const injectionPayload = `'; DROP TABLE guards; -- ${SECRET}`;
+    assert.equal(sanitizeAddressInput(injectionPayload), "");
+
+    const splitByControls = `${SECRET.slice(0, 10)}\u0000\u200D\u202E${SECRET.slice(10)}`;
+    assert.equal(sanitizeAddressInput(splitByControls), "");
+
+    assert.equal(sanitizeAddressInput(`${PUBLIC}\u0000\u202E`), PUBLIC);
+  });
+});
+
+describe("label edge cases (#730)", () => {
+  it("computes UTF-16 indices across surrogate pairs and names paragraph/fallback classes", () => {
+    // "🚀" occupies 2 UTF-16 code units, so U+200B sits at index 4 (position 5).
+    const afterEmoji = findDisallowedLabelChar("🚀 a\u200B");
+    assert.deepEqual(afterEmoji, { index: 4, code: "U+200B", name: "ZERO WIDTH SPACE" });
+
+    assert.deepEqual(findDisallowedLabelChar("a\u2029b"), {
+      index: 1,
+      code: "U+2029",
+      name: "PARAGRAPH SEPARATOR",
+    });
+    assert.deepEqual(findDisallowedLabelChar("a\u200Eb"), {
+      index: 1,
+      code: "U+200E",
+      name: "FORMAT CHARACTER",
+    });
+    assert.deepEqual(findDisallowedLabelChar("a\u0001b"), {
+      index: 1,
+      code: "U+0001",
+      name: "CONTROL CHARACTER",
+    });
+  });
+
+  it("handles very long valid labels without error", () => {
+    const longLabel = "Treasury ".repeat(500).trim();
+    assert.equal(validateLabel(longLabel).ok, true);
+  });
+});
+
+describe("redactDiagnostics (#730)", () => {
+  it("leaves empty strings, public addresses, and 64-char hex hashes untouched", () => {
+    assert.equal(redactDiagnostics(""), "");
+    const txHash = "a1b2c3d4".repeat(8);
+    const clean = `Guard ${CONTRACT} admin ${PUBLIC} tx ${txHash} failed: invalid_config`;
+    assert.equal(redactDiagnostics(clean), clean);
+  });
+
+  it("redacts split secret seeds, URL credentials, query params, auth headers, and JSON fields", () => {
+    const splitSecret = `${SECRET.slice(0, 20)}\u200B\uFEFF${SECRET.slice(20)}`;
+    assert.equal(redactDiagnostics(`seed=${splitSecret}`), "seed=[REDACTED]");
+
+    assert.equal(
+      redactDiagnostics("https://alice:hunter2@rpc.example.com/path?api_key=xyz123#frag"),
+      "https://alice:[REDACTED]@rpc.example.com/path?api_key=[REDACTED]#frag",
+    );
+
+    assert.equal(
+      redactDiagnostics("Authorization: Bearer tok_abc.123\nX-Auth-Token: raw-hdr"),
+      "Authorization: [REDACTED]\nX-Auth-Token: [REDACTED]",
+    );
+
+    assert.equal(
+      redactDiagnostics('{"mnemonic":"twelve words here","guard":"' + CONTRACT + '"}'),
+      '{"mnemonic":"[REDACTED]","guard":"' + CONTRACT + '"}',
+    );
+
+    assert.equal(redactDiagnostics("Header: Basic dXNlcjpzZWNyZXQ="), "Header: Basic [REDACTED]");
+  });
+});
+
+describe("alert store and guard edge cases (#730)", () => {
+  it("preserves the first attempt timestamp across repeat alerts and ignores redundant dismiss", () => {
+    dismissSecretKeyAlert();
+    let notifications = 0;
+    const unsubscribe = subscribeSecretKeyAlerts(() => {
+      notifications += 1;
+    });
+    try {
+      assert.equal(notifications, 1);
+      dismissSecretKeyAlert();
+      assert.equal(notifications, 1, "dismissing when already null must not emit");
+
+      raiseSecretKeyAlert(1_000_000);
+      raiseSecretKeyAlert(2_000_000);
+      assert.deepEqual(getSecretKeyAlert(), {
+        message: SECRET_KEY_WARNING,
+        attempts: 2,
+        at: 1_000_000,
+      });
+    } finally {
+      unsubscribe();
+      dismissSecretKeyAlert();
+    }
+  });
+
+  it("supports custom target document, clipboardData fallback/absence, and email/url/tel inputs", () => {
+    dismissSecretKeyAlert();
+    const uninstall = installSecretKeyGuard({ target: document });
+    const field = document.createElement("input");
+    field.type = "email";
+    document.body.appendChild(field);
+    try {
+      // Missing clipboardData does not block or throw.
+      const noClip = document.createEvent("Event");
+      noClip.initEvent("paste", true, true);
+      field.dispatchEvent(noClip);
+      assert.equal(getSecretKeyAlert(), null);
+
+      // Throwing text/plain falls back to text.
+      const fallbackPaste = document.createEvent("Event") as Event & { clipboardData?: unknown };
+      fallbackPaste.initEvent("paste", true, true);
+      fallbackPaste.clipboardData = {
+        getData: (type: string) => {
+          if (type === "text/plain") throw new Error("unsupported");
+          return SECRET;
+        },
+      };
+      field.dispatchEvent(fallbackPaste);
+      assert.equal(field.value, "");
+      assert.ok(getSecretKeyAlert());
+
+      dismissSecretKeyAlert();
+      for (const type of ["url", "tel"]) {
+        const typedField = document.createElement("input");
+        typedField.type = type;
+        document.body.appendChild(typedField);
+        typedField.value = SECRET;
+        const ev = document.createEvent("Event");
+        ev.initEvent("input", true, false);
+        typedField.dispatchEvent(ev);
+        assert.equal(typedField.value, "", `${type} field must be cleared`);
+        assert.ok(getSecretKeyAlert());
+        dismissSecretKeyAlert();
+        typedField.remove();
+      }
+    } finally {
+      field.remove();
+      uninstall();
+      dismissSecretKeyAlert();
+    }
   });
 });

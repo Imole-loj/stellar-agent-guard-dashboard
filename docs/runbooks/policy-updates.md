@@ -95,21 +95,35 @@ over.
 
 Field by field:
 
-| Field                               | Meaning                                                                       | Notes                                                                                       |
-| ----------------------------------- | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
-| **Per-transaction cap**             | Largest single SAC transfer allowed                                           | Blank = no per-transaction cap. Whole units only.                                           |
-| **Rolling-window cap**              | Total spend allowed inside a genuinely rolling window                         | Blank = no rolling cap.                                                                     |
-| **Rolling-window length (seconds)** | How far back the rolling sum looks                                            | Must be non-zero whenever a rolling cap is set.                                             |
-| **Dead-man grace (seconds)**        | Auto-freeze if the agent has not heartbeated within this many seconds         | Blank = DMS off.                                                                            |
-| **Active from / until**             | Unix seconds; restricts execution to an interval                              | Blank both for unrestricted. `until` must be later than `from`.                             |
-| **Assets**                          | SAC token contracts, one per line                                             | Transfers of these tokens get **full recipient and amount enforcement**.                    |
-| **Per-asset cap overrides**         | Bulk-edit asset addresses and positive stroop caps; import/export CSV or JSON | Imported rows are **merged by contract address**; the badge shows what each import changed. |
-| **Recipients**                      | One address per line                                                          | With the allowlist on, a transfer to an unlisted address is refused.                        |
-| **Allow any recipient**             | Turns the recipient allowlist off                                             | Caps still apply.                                                                           |
-| **Protocols**                       | `C…`, or `C…:swap,deposit` for a per-function allowlist                       | One per line. No colon = any function on that contract.                                     |
-| **Start paused**                    | Installs the policy but refuses every call until resumed                      | The safe way to stage a policy change.                                                      |
+| Field                               | Meaning                                                                                                                  | Notes                                                                                                                  |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------- |
+| **Per-transaction cap**             | Largest single SAC transfer allowed                                                                                      | Blank = no per-transaction cap. Whole units only.                                                                      |
+| **Rolling-window cap**              | Total spend allowed inside a genuinely rolling window                                                                    | Blank = no rolling cap.                                                                                                |
+| **Rolling-window length (seconds)** | How far back the rolling sum looks                                                                                       | Must be non-zero whenever a rolling cap is set.                                                                        |
+| **Dead-man grace (seconds)**        | Auto-freeze if the agent has not heartbeated within this many seconds                                                    | Blank = DMS off.                                                                                                       |
+| **Active from / until**             | Unix seconds; restricts execution to an interval                                                                         | Blank both for unrestricted. `until` must be later than `from`.                                                        |
+| **Assets**                          | SAC token contracts, one per line                                                                                        | Transfers of these tokens get **full recipient and amount enforcement**.                                               |
+| **Per-asset cap overrides**         | Locally review exact integer-stroop caps, token precision, and a fresh guard-balance advisory; import/export CSV or JSON | Imported rows are **merged by contract address**; rows and notes remain local and are not part of the on-chain policy. |
+| **Recipients**                      | One address per line                                                                                                     | With the allowlist on, a transfer to an unlisted address is refused.                                                   |
+| **Allow any recipient**             | Turns the recipient allowlist off                                                                                        | Caps still apply.                                                                                                      |
+| **Protocols**                       | `C…`, or `C…:swap,deposit` for a per-function allowlist                                                                  | One per line. No colon = any function on that contract.                                                                |
+| **Start paused**                    | Installs the policy but refuses every call until resumed                                                                 | The safe way to stage a policy change.                                                                                 |
+
+Beside each optional field, the form now shows the **effective default** the
+contract applies when the field is blank or the toggle is off, with a link to the
+[contract validation rules and accepted-but-inert configurations](https://github.com/Stellar-Agent-Guard/stellar-agent-guard-contracts/blob/main/SPEC.md#validation-rules-and-accepted-but-inert-configurations).
+Read those notes as part of staging: an empty asset list is a transfer lock, an
+empty protocol list blocks external calls, and blank caps are disabled rather
+than unlimited-but-still-metered.
 
 Two behaviours worth knowing:
+
+- Cap rows retain their exact integer stroop value if refreshed token decimals differ. The
+  human-readable approximation is recalculated; change the integer explicitly if the intended cap
+  should change. Balance warnings use only a successful read less than 60 seconds old, and RPC
+  failures remain visible rather than being treated as zero.
+- Optional purpose notes for assets, recipients, and protocols are stored in this browser under the
+  active guard and network. They are operator annotations, not policy or chain-state claims.
 
 - **`Load installed`** discards your edits and re-reads the chain, so you can start
   over from what is actually live.
@@ -137,6 +151,16 @@ unintended edit — use `Load installed` and start again.
 The console validates the draft locally and lists every problem **before** Freighter
 is ever prompted. The submit button stays disabled while any issue remains.
 
+A per-field summary appears **before** the `Review` line. Each problem is linked to
+the field that caused it; selecting a link moves focus to that input, reveals the
+same inline error message, and announces the field and message to screen readers.
+The full list stays visible until every issue is fixed.
+
+Imported JSON and presets use the same validation gate as hand-edited drafts. An
+export file with a malformed identifier, unknown version, wrong network, a cap past
+the `i128` boundary, or a cross-field error such as a rolling cap with a blank
+window is refused before it can be staged for signing.
+
 Validation rules you will hit:
 
 - Caps must be whole numbers of units, or blank. `1,000` is rejected — separators
@@ -157,7 +181,25 @@ Do not work around a validation error by leaving a field blank: blank means
 
 ## 6. Pre-flight security checklist
 
+The console screens every address in **Assets**, **Recipients**, **Protocols** and
+**Per-asset cap overrides** against an embedded warning registry of known
+malicious Stellar addresses, and shows a red panel naming any hit while you are
+still editing. See
+[Policy configurator → Flagged-address screening](../screens/policy-configurator.md#flagged-address-screening).
+
+> ⚠️ **A clear screen is not a clean bill.** The registry is a small, dated
+> snapshot compiled into the build, not a live reputation feed. An address it
+> does not list is _unknown here_, not verified — so the checklist below still
+> applies in full.
+
 Tick every box that applies before signing.
+
+- [ ] **The registry check passed, or you know why you are overriding it.** If a
+      red warning appears, open each **verify the report** link and read it. To
+      proceed you must tick the acknowledgement _and_ type `PROCEED`. Overriding is
+      a deliberate, recorded act — do it only because you have verified the
+      address, never because you are in a hurry. Editing the address list after
+      overriding re-arms the gate.
 
 - [ ] **Asset contract IDs verified on Stellar Expert.** For each address in
       **Assets**, open
@@ -191,13 +233,18 @@ Tick every box that applies before signing.
 
 1. Confirm the `Review` line one more time.
 2. Click **Sign and install policy**. Freighter prompts for signature.
-3. The panel reports one of three outcomes — read which one:
+3. The panel reports one of four outcomes — read which one:
    - **Landed on chain** — a `set_policy` transaction hash and ledger are shown. The
      receipt proves the write; it does not prove the policy is what you meant.
    - **Refused during simulation** — nothing was broadcast and nothing was paid.
      The detail names the stage. Fix and re-submit.
    - **Broadcast but rejected on chain** — a hash is shown and the transaction was
      included and rejected. The fee was spent. The detail explains why.
+   - **Broadcast, never answered** — the console sent the transaction and the network
+     fell silent, so whether the policy changed is **unknown**, not failed. The hash is
+     shown anyway. Resolve it from the chain — section 8, or the explorer — before
+     signing the same change again: a second send does not retry the first one, it puts
+     a second write on the network. Nothing here re-broadcasts on its own.
 4. Any refused-decision diagnostics are pushed into the telemetry feed as
    **diagnostic** rows, labelled as such — they are local evidence of a refusal, not
    ledger history.
@@ -307,7 +354,9 @@ For every policy update, record:
 
 The console's transaction history panel keeps a local record of this console's own
 writes, exportable as CSV or JSON — but it is **local to the browser profile**. Export
-it to durable storage whenever the change must remain auditable.
+it to durable storage whenever the change must remain auditable. If the profile is
+lost before the export, the local record is gone; [Lost browser profile
+recovery](./lost-browser-profile.md) lists what can and cannot be restored.
 
 ---
 
@@ -321,3 +370,25 @@ it to durable storage whenever the change must remain auditable.
 
 > ⚠️ This is unaudited security tooling that gates real fund access. Do not deploy
 > to mainnet without an independent audit.
+
+## Several tabs, wallets and networks
+
+- **A policy installed in another tab while you are editing.** Your draft is
+  kept exactly as typed and nothing is merged. The form says that the installed
+  policy changed while you were editing; review your draft against what is
+  installed now, or choose **Load the installed policy** to start from it.
+  Covered by `tests/e2e/policyTabIsolation.spec.ts`.
+- **The wallet switches network.** Moving into a network mismatch, or back out
+  of one, drops every guard summary read before the switch: panels reload from
+  fresh chain reads. Layout, density and theme preferences are kept. Covered by
+  `tests/e2e/networkSwitchInvalidation.spec.ts`.
+- **Fleet edits in two tabs.** Adding or removing a saved guard in one tab
+  updates the fleet table in the others at once, so an addition is not hidden
+  and a removal is not brought back by a refresh. Registry edits never write to
+  the chain. Covered by `tests/e2e/fleetConcurrentTabs.spec.ts`.
+- **A deploy interrupted mid-flight.** A wallet refusal before broadcast sends
+  nothing, and nothing is retried until you ask. If the connection drops after
+  the transaction was broadcast, the console says the write may have reached
+  the network and does not resubmit; the deploy panel then reads the predicted
+  address from the chain and refuses to create a second instance there.
+  Covered by `tests/e2e/deployInterruption.spec.ts`.
