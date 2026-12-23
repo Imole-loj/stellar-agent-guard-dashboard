@@ -176,6 +176,159 @@ function validThresholds(thresholds: MultisigThresholds | null): thresholds is M
 }
 
 /**
+ * Collect the set of signer keys that signed the envelope, counting each key
+ * once, and listing any keys whose signature appears more than once.
+ */
+function collectSignedKeys(signatures: readonly EnvelopeSignature[]): {
+  signedKeys: Set<string>;
+  duplicateSignatures: string[];
+} {
+  const signedKeys = new Set<string>();
+  const duplicateSignatures: string[] = [];
+  for (const signature of signatures) {
+    if (signedKeys.has(signature.signer)) {
+      if (!duplicateSignatures.includes(signature.signer)) {
+        duplicateSignatures.push(signature.signer);
+      }
+      continue;
+    }
+    signedKeys.add(signature.signer);
+  }
+  return { signedKeys, duplicateSignatures };
+}
+
+/**
+ * Sum the weight of account signers whose key appears in the signed set,
+ * ignoring zero-weight (disabled) signers.
+ */
+function computeCollectedWeight(
+  accountSigners: readonly MultisigSigner[],
+  signedKeys: Set<string>,
+): number {
+  let collectedWeight = 0;
+  for (const signer of accountSigners) {
+    if (signedKeys.has(signer.key) && signer.weight > 0) {
+      collectedWeight += signer.weight;
+    }
+  }
+  return collectedWeight;
+}
+
+/**
+ * Validate signer keys and weights, duplicate signer keys, signature-data
+ * completeness, and thresholds, appending any problems to `incompleteReasons`.
+ * Returns the (possibly extended) list of incomplete reasons.
+ */
+function validateSignerData(
+  accountSigners: readonly MultisigSigner[],
+  incompleteReasons: string[],
+  signatureDataComplete: boolean | undefined,
+  thresholds: MultisigThresholds | null,
+): string[] {
+  const reasons = [...incompleteReasons];
+  if (
+    accountSigners.some(
+      (signer) =>
+        typeof signer.key !== "string" ||
+        signer.key.length === 0 ||
+        !Number.isInteger(signer.weight) ||
+        signer.weight < 0 ||
+        signer.weight > 255,
+    )
+  ) {
+    reasons.push("One or more signer keys or weights are invalid.");
+  }
+  if (new Set(accountSigners.map((signer) => signer.key)).size !== accountSigners.length) {
+    reasons.push("The account signer list contains duplicate signer keys.");
+  }
+  if (!signatureDataComplete) {
+    reasons.push("Envelope signature hints do not uniquely identify the account signers.");
+  }
+  if (!validThresholds(thresholds)) {
+    reasons.push("One or more account thresholds are missing or invalid.");
+  }
+  return reasons;
+}
+
+/**
+ * The weight a given threshold level requires, or `null` when thresholds are
+ * missing or invalid.
+ */
+function requiredWeightForLevel(
+  level: ThresholdLevel,
+  thresholds: MultisigThresholds | null,
+): number | null {
+  if (!validThresholds(thresholds)) return null;
+  return level === "low"
+    ? thresholds.low_threshold
+    : level === "high"
+      ? thresholds.high_threshold
+      : thresholds.med_threshold;
+}
+
+/**
+ * Build the per-threshold progress entries (low, med, high) from the same
+ * collected weight and threshold configuration.
+ */
+function buildThresholdProgress(
+  collectedWeight: number,
+  thresholds: MultisigThresholds | null,
+  evaluationStatus: MultisigEvaluationStatus,
+  remainingFor: (requiredWeight: number) => number | null,
+): [ThresholdProgress, ThresholdProgress, ThresholdProgress] {
+  return (["low", "med", "high"] as const).map((thresholdLevel) => {
+    const requiredWeight = requiredWeightForLevel(thresholdLevel, thresholds);
+    return {
+      level: thresholdLevel,
+      requiredWeight,
+      collectedWeight,
+      remainingWeight: requiredWeight === null ? null : remainingFor(requiredWeight),
+      met:
+        evaluationStatus === "supported" &&
+        requiredWeight !== null &&
+        collectedWeight >= requiredWeight,
+    };
+  }) as [ThresholdProgress, ThresholdProgress, ThresholdProgress];
+}
+
+/**
+ * Build per-signer status entries, in the account's signer order. A signed
+ * zero-weight signer is still shown as signed; a pending signer's `weightNeeded`
+ * is capped at the remaining shortfall.
+ */
+function buildSignerStatuses(
+  accountSigners: readonly MultisigSigner[],
+  signedKeys: Set<string>,
+  requiredWeight: number | null,
+  collectedWeight: number,
+  evaluationStatus: MultisigEvaluationStatus,
+): SignerStatus[] {
+  const shortfall = requiredWeight === null ? null : Math.max(0, requiredWeight - collectedWeight);
+  return accountSigners.map((signer) => {
+    const signed = signedKeys.has(signer.key);
+    const base = {
+      key: signer.key,
+      label: signer.label,
+      weight: signer.weight,
+      ...(signer.kind === undefined ? {} : { kind: signer.kind }),
+    };
+    if (signed && signer.weight > 0) {
+      return { ...base, status: "signed", weightNeeded: null };
+    }
+    return {
+      ...base,
+      status: signed ? "signed" : "pending",
+      weightNeeded:
+        evaluationStatus !== "supported"
+          ? null
+          : signer.weight > 0 && shortfall !== null
+            ? Math.min(signer.weight, shortfall)
+            : 0,
+    };
+  });
+}
+
+/**
  * Evaluate a pending envelope against the account's signers and thresholds.
  *
  * Rules:
@@ -196,6 +349,23 @@ function validThresholds(thresholds: MultisigThresholds | null): thresholds is M
  *  - Non-Ed25519 signers with weight cannot be matched from the envelope's
  *    4-byte signature hints. As soon as one exists (or the caller reports
  *    ambiguous hint matching), no threshold is declared met.
+ *
+ * @param params - The account signers, thresholds, envelope signatures, and
+ *   optional threshold level and completeness signals.
+ * @param params.signers - The account's signers, as Horizon reports them.
+ * @param params.thresholds - The account's signature thresholds, or `null` when
+ *   unavailable.
+ * @param params.signatures - The signatures present on the pending envelope.
+ * @param params.thresholdLevel - Which threshold governs. Defaults to `"med"`.
+ *   Admin writes are medium-threshold operations.
+ * @param params.signatureDataComplete - `false` when the caller could not
+ *   attribute every envelope signature to exactly one account signer. Defaults
+ *   to `true`.
+ * @param params.incompleteReasons - Additional account-read incompleteness
+ *   reported by the reader.
+ * @returns The tracker's verdict: whether the envelope is submittable, the
+ *   collected and required weight, per-signer status, per-threshold progress,
+ *   and any reasons evaluation could not proceed.
  */
 export function evaluateApprovalState(params: {
   signers: readonly MultisigSigner[];
@@ -214,54 +384,19 @@ export function evaluateApprovalState(params: {
 }): MultisigApprovalState {
   const { signers: accountSigners, thresholds, signatures } = params;
   const level = params.thresholdLevel ?? "med";
+  const signatureDataComplete = params.signatureDataComplete ?? true;
 
-  // Count each signer once, no matter how many times the envelope carries their
-  // signature. Removing from the set as we walk the account signers also makes
-  // a signature from a removed key contribute nothing.
-  const signedKeys = new Set<string>();
-  const duplicateSignatures: string[] = [];
-  for (const signature of signatures) {
-    if (signedKeys.has(signature.signer)) {
-      if (!duplicateSignatures.includes(signature.signer)) {
-        duplicateSignatures.push(signature.signer);
-      }
-      continue;
-    }
-    signedKeys.add(signature.signer);
-  }
-
-  let collectedWeight = 0;
-  for (const signer of accountSigners) {
-    if (signedKeys.has(signer.key) && signer.weight > 0) {
-      collectedWeight += signer.weight;
-    }
-  }
+  const { signedKeys, duplicateSignatures } = collectSignedKeys(signatures);
+  const collectedWeight = computeCollectedWeight(accountSigners, signedKeys);
 
   const unattributable = accountSigners.filter((signer) => signer.weight > 0 && !isEd25519(signer));
-  const incompleteReasons = [...(params.incompleteReasons ?? [])];
-  if (
-    accountSigners.some(
-      (signer) =>
-        typeof signer.key !== "string" ||
-        signer.key.length === 0 ||
-        !Number.isInteger(signer.weight) ||
-        signer.weight < 0 ||
-        signer.weight > 255,
-    )
-  ) {
-    incompleteReasons.push("One or more signer keys or weights are invalid.");
-  }
-  if (new Set(accountSigners.map((signer) => signer.key)).size !== accountSigners.length) {
-    incompleteReasons.push("The account signer list contains duplicate signer keys.");
-  }
-  if (!(params.signatureDataComplete ?? true)) {
-    incompleteReasons.push(
-      "Envelope signature hints do not uniquely identify the account signers.",
-    );
-  }
-  if (!validThresholds(thresholds)) {
-    incompleteReasons.push("One or more account thresholds are missing or invalid.");
-  }
+  const incompleteReasons = validateSignerData(
+    accountSigners,
+    [...(params.incompleteReasons ?? [])],
+    signatureDataComplete,
+    thresholds,
+  );
+
   const evaluationStatus: MultisigEvaluationStatus =
     unattributable.length > 0
       ? "unsupported"
@@ -279,65 +414,25 @@ export function evaluateApprovalState(params: {
 
   const remainingFor = (requiredWeight: number): number | null => {
     if (evaluationStatus !== "supported") return null;
-    const missing = Math.max(0, requiredWeight - collectedWeight);
-    return missing;
+    return Math.max(0, requiredWeight - collectedWeight);
   };
 
-  const thresholdProgress = (["low", "med", "high"] as const).map((thresholdLevel) => {
-    const requiredWeight = validThresholds(thresholds)
-      ? thresholdLevel === "low"
-        ? thresholds.low_threshold
-        : thresholdLevel === "high"
-          ? thresholds.high_threshold
-          : thresholds.med_threshold
-      : null;
-    return {
-      level: thresholdLevel,
-      requiredWeight,
-      collectedWeight,
-      remainingWeight: requiredWeight === null ? null : remainingFor(requiredWeight),
-      met:
-        evaluationStatus === "supported" &&
-        requiredWeight !== null &&
-        collectedWeight >= requiredWeight,
-    };
-  }) as [ThresholdProgress, ThresholdProgress, ThresholdProgress];
+  const thresholdsProgress = buildThresholdProgress(
+    collectedWeight,
+    thresholds,
+    evaluationStatus,
+    remainingFor,
+  );
 
-  const requiredWeight = validThresholds(thresholds)
-    ? level === "low"
-      ? thresholds.low_threshold
-      : level === "high"
-        ? thresholds.high_threshold
-        : thresholds.med_threshold
-    : null;
+  const requiredWeight = requiredWeightForLevel(level, thresholds);
 
-  // Build statuses only after the total is known, so every pending signer sees
-  // the same shortfall rather than the partial total accumulated so far.
-  const signers: SignerStatus[] = accountSigners.map((signer) => {
-    const signed = signedKeys.has(signer.key);
-    const base = {
-      key: signer.key,
-      label: signer.label,
-      weight: signer.weight,
-      ...(signer.kind === undefined ? {} : { kind: signer.kind }),
-    };
-    if (signed && signer.weight > 0) {
-      return { ...base, status: "signed", weightNeeded: null };
-    }
-    const shortfall =
-      requiredWeight === null ? null : Math.max(0, requiredWeight - collectedWeight);
-    return {
-      ...base,
-      status: signed ? "signed" : "pending",
-      // A disabled (weight-0) signer cannot help reach the threshold.
-      weightNeeded:
-        evaluationStatus !== "supported"
-          ? null
-          : signer.weight > 0 && shortfall !== null
-            ? Math.min(signer.weight, shortfall)
-            : 0,
-    };
-  });
+  const signers = buildSignerStatuses(
+    accountSigners,
+    signedKeys,
+    requiredWeight,
+    collectedWeight,
+    evaluationStatus,
+  );
 
   const unattributableSigners = signers.filter((signer) =>
     unattributable.some((accountSigner) => accountSigner.key === signer.key),
@@ -354,7 +449,7 @@ export function evaluateApprovalState(params: {
       (requiredWeight > 0 ? collectedWeight >= requiredWeight : true),
     signers,
     remainingWeight: requiredWeight === null ? null : remainingFor(requiredWeight),
-    thresholds: thresholdProgress,
+    thresholds: thresholdsProgress,
     coverage,
     unattributableSigners,
     duplicateSignatures,
@@ -367,6 +462,11 @@ export function evaluateApprovalState(params: {
  * Returned as signer keys so the UI can render "waiting on" without re-deriving
  * it, and capped at exactly the signers whose signature could still move the
  * envelope towards the threshold.
+ *
+ * @param state - The tracker's verdict on one pending envelope.
+ * @returns Signer keys that still need to sign, ordered to reach the threshold
+ *   soonest. Empty when evaluation is not supported, the envelope is already
+ *   ready, or no governing threshold is known.
  */
 export function pendingSigners(state: MultisigApprovalState): string[] {
   if (state.evaluationStatus !== "supported" || state.ready || state.requiredWeight === null)
@@ -383,7 +483,13 @@ export function pendingSigners(state: MultisigApprovalState): string[] {
   return waiting;
 }
 
-/** The canonical summary line the tracker displays. */
+/**
+ * The canonical summary line the tracker displays.
+ *
+ * @param state - The tracker's verdict on one pending envelope.
+ * @returns A human-readable summary of collected vs required weight and
+ *   per-signer status, or an explanation of why evaluation could not proceed.
+ */
 export function approvalSummary(state: MultisigApprovalState): string {
   if (state.evaluationStatus !== "supported") {
     return `Approval threshold cannot be evaluated: ${state.evaluationReasons.join(" ")}`;
@@ -400,6 +506,10 @@ export function approvalSummary(state: MultisigApprovalState): string {
  *
  * Deliberately never renders `null` as `0`: an unknown shortfall is described
  * as unknown, naming the signer data that prevents an exact figure.
+ *
+ * @param state - The tracker's verdict on one pending envelope.
+ * @returns A description of the remaining signer weight required, or an
+ *   explanation of why the threshold status is unknown.
  */
 export function remainingWeightSummary(state: MultisigApprovalState): string {
   const governing = THRESHOLD_LABELS.med;
@@ -412,7 +522,14 @@ export function remainingWeightSummary(state: MultisigApprovalState): string {
   return `${state.remainingWeight} more signer weight is required at the ${governing.toLowerCase()}.`;
 }
 
-/** Describe signer and threshold changes between two live account snapshots. */
+/**
+ * Describe signer and threshold changes between two live account snapshots.
+ *
+ * @param previous - The prior approval state.
+ * @param current - The current approval state.
+ * @returns A list of human-readable change descriptions: signers added or
+ *   removed, weight changes, and threshold changes.
+ */
 export function signerRuleChanges(
   previous: MultisigApprovalState,
   current: MultisigApprovalState,
@@ -455,6 +572,10 @@ export function signerRuleChanges(
  * The ceiling is the threshold, not the account's total weight: extra surplus
  * signatures should not read as "more than done". A threshold of 0 is complete
  * by definition and returns 100.
+ *
+ * @param state - The tracker's verdict on one pending envelope.
+ * @returns The completion percentage (0–100). `0` when evaluation is not
+ *   supported or no governing threshold is known; `100` for a zero threshold.
  */
 export function approvalPercent(state: MultisigApprovalState): number {
   if (state.evaluationStatus !== "supported" || state.requiredWeight === null) return 0;
@@ -864,6 +985,28 @@ function mergeMultiEnvelopes(params: MergeSignedEnvelopesParams): MergeSignedEnv
   };
 }
 
+/**
+ * Merge signed transaction envelopes into one envelope carrying every unique
+ * signature. Supports two calling styles: two envelopes as separate arguments
+ * (returns `EnvelopeMergeResult`), or a single `MergeSignedEnvelopesParams`
+ * object (returns `MergeSignedEnvelopesResult`).
+ *
+ * When `signers` are supplied, signatures are cryptographically verified
+ * against the network hash; unverifiable signatures cause the merge to fail.
+ * Envelopes that carry different transaction bodies, networks, sources,
+ * sequences, fees, memos, operations, or auth entries are refused.
+ *
+ * @overload - Merge two envelopes passed as separate arguments.
+ * @param baseInput - The base signed envelope.
+ * @param incomingInput - The incoming signed envelope to merge into the base.
+ * @returns An `EnvelopeMergeResult` with the merged envelope XDR, hash, and
+ *   signature counts, or an error with the differing intent fields.
+ * @overload - Merge many envelopes from a single params object.
+ * @param params - The envelopes to merge, optional network passphrase, and
+ *   optional known signer public keys for verification.
+ * @returns A `MergeSignedEnvelopesResult` with merged XDR, facts, signatures,
+ *   duplicates, and conflicts, or an error with mismatches.
+ */
 export function mergeSignedEnvelopes(
   baseInput: SignedEnvelopeInput,
   incomingInput: SignedEnvelopeInput,
