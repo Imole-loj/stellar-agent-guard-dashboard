@@ -80,7 +80,7 @@ function snapshotWith(status: ReadResult<GuardStatus>): GuardSnapshot {
     window: { ok: true, value: null },
     identity: {
       ok: true,
-      value: { reportedWasmHash: "abc123", fetchedSha256: "abc123", bytes: 39_673, match: true },
+      value: { reportedWasmHash: "abc123", fetchedSha256: "abc123", bytes: 39_673, match: true, source: "network", verifiedAt: READ_AT },
     },
   };
 }

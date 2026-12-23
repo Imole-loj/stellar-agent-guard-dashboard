@@ -60,7 +60,14 @@ function snapshot(): GuardSnapshot {
     window: { ok: true, value: null },
     identity: {
       ok: true,
-      value: { reportedWasmHash: null, fetchedSha256: "", bytes: 0, match: false },
+      value: {
+        reportedWasmHash: null,
+        fetchedSha256: "",
+        bytes: 0,
+        match: false,
+        source: "network",
+        verifiedAt: "2026-09-25T10:00:00.000Z",
+      },
     },
   };
 }
