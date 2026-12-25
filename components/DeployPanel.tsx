@@ -409,7 +409,7 @@ export function DeployPanel() {
   const plan = planFor?.key === planKey && !predictionProblem ? planFor.plan : null;
   const stalePlan = planFor && planFor.key !== planKey ? planFor : null;
   const staleChanges = stalePlan ? deployPredictionChanges(stalePlan.prediction, prediction) : [];
-  const deployCost =
+  const deployCostResult =
     wallet && balance !== null
       ? deployCostBreakdown({
           uploadWasm: plan ? !plan.codePresent : false,
@@ -418,6 +418,10 @@ export function DeployPanel() {
           accountBalanceXlm: balance,
         })
       : null;
+  const deployCost =
+    deployCostResult !== null && deployCostResult.ok ? deployCostResult.breakdown : null;
+  const deployCostError =
+    deployCostResult !== null && !deployCostResult.ok ? deployCostResult.error : null;
 
   useEffect(() => {
     if (!wallet || predictionProblem) return;
@@ -1137,6 +1141,13 @@ export function DeployPanel() {
               {deployCost.sourceNote}
             </div>
           )}
+        </div>
+      )}
+
+      {wallet && plan && deployCostError && (
+        <div className="error" role="alert" style={{ marginTop: 12 }}>
+          <strong>Deployment reserve estimate unavailable</strong>
+          <span className="tiny">{deployCostError.message}</span>
         </div>
       )}
 
