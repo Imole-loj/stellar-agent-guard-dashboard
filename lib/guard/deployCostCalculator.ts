@@ -35,11 +35,7 @@ export type DeployCostErrorCode =
 
 /** The input field that made a deploy cost calculation invalid. */
 export type DeployCostErrorField =
-  | "input"
-  | "uploadWasm"
-  | "wasmBytes"
-  | "contractInstanceBytes"
-  | "accountBalanceXlm";
+  "input" | "uploadWasm" | "wasmBytes" | "contractInstanceBytes" | "accountBalanceXlm";
 
 export interface DeployCostError {
   code: DeployCostErrorCode;
@@ -49,8 +45,7 @@ export interface DeployCostError {
 
 /** The calculator reports invalid inputs as values instead of throwing. */
 export type DeployCostResult =
-  | { ok: true; breakdown: DeployCostBreakdown }
-  | { ok: false; error: DeployCostError };
+  { ok: true; breakdown: DeployCostBreakdown } | { ok: false; error: DeployCostError };
 
 const STROOPS_PER_XLM = 10_000_000n;
 

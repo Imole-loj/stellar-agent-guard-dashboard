@@ -20,7 +20,7 @@ const UPLOAD_INPUT: DeployCostInput = {
 function expectSuccess(input: DeployCostInput): DeployCostBreakdown {
   const result = calculateDeployCost(input);
   assert.equal(result.ok, true);
-  if (!result.ok) throw new Error(`expected success, got ${result.error.code}`);
+  if (!result.ok) throw new Error("expected success, got failure");
   return result.breakdown;
 }
 
