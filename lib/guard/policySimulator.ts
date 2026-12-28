@@ -59,6 +59,7 @@ export interface SpendCurvePoint {
   spendStroops: bigint;
 }
 
+/** Aggregate counts, per-event verdicts, spend curve, and summary produced by {@link simulatePolicy}. */
 export interface SimulationResult {
   /** Events considered (all inputs, including unjudgeable ones). */
   total: number;
@@ -79,6 +80,7 @@ export interface SimulationResult {
   summary: string;
 }
 
+/** Optional controls for {@link simulatePolicy}. */
 export interface SimulationOptions {
   /**
    * "Now" for active-window and rolling-window math, in ms. Defaults to the
@@ -89,13 +91,35 @@ export interface SimulationOptions {
 
 const MS_PER_SEC = 1_000n;
 
-/** Pull the transfer amount (stroops) out of an auth event's data, if present. */
-function eventAmount(event: TelemetryEvent): bigint | null {
-  const data = event.data;
-  if (typeof data !== "object" || data === null) return null;
-  const record = (data as { record?: unknown }).record;
-  if (typeof record !== "object" || record === null) return null;
-  const raw = (record as { amount?: unknown }).amount;
+interface WindowEntry {
+  time: number;
+  amount: bigint;
+}
+
+interface PolicyBounds {
+  windowMs: bigint;
+  activeFromMs: bigint | null;
+  activeUntilMs: bigint | null;
+  perTxCap: bigint;
+  windowCap: bigint;
+  paused: boolean;
+}
+
+interface PolicyVerdict {
+  outcome: SimulationOutcome;
+  reason: SimulationRejectionReason | SimulationThrottleReason | null;
+}
+
+interface SimulationCounts {
+  judged: number;
+  approved: number;
+  throttled: number;
+  rejected: number;
+  perTxCapBlocks: number;
+}
+
+/** Coerce a decoded `amount` field (bigint, non-negative number, or digit string) to stroops. */
+function parseAmountValue(raw: unknown): bigint | null {
   if (typeof raw === "bigint") return raw;
   if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) return BigInt(Math.trunc(raw));
   // String form arrives from decoders that preserve i128 textually.
@@ -103,21 +127,131 @@ function eventAmount(event: TelemetryEvent): bigint | null {
   return null;
 }
 
-/** Millisecond timestamp of an event, falling back to when this console saw it. */
-function eventTime(event: TelemetryEvent): number | null {
-  if (event.ledgerClosedAt) {
-    const parsed = Date.parse(event.ledgerClosedAt);
-    if (Number.isFinite(parsed)) return parsed;
-  }
-  if (event.observedAt) {
-    const parsed = Date.parse(event.observedAt);
-    if (Number.isFinite(parsed)) return parsed;
-  }
-  return null;
+/** Pull the transfer amount (stroops) out of an auth event's data, if present. */
+function eventAmount(event: TelemetryEvent): bigint | null {
+  const data = event.data;
+  if (typeof data !== "object" || data === null) return null;
+  const record = (data as { record?: unknown }).record;
+  if (typeof record !== "object" || record === null) return null;
+  return parseAmountValue((record as { amount?: unknown }).amount);
 }
 
-function isJudgeable(event: TelemetryEvent): boolean {
-  return event.kind === "auth_checked" && eventAmount(event) !== null;
+/** Parse an ISO timestamp string into millisecond epoch, or `null` when absent/invalid. */
+function parseTimestamp(iso: string | null | undefined): number | null {
+  if (!iso) return null;
+  const parsed = Date.parse(iso);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/** Millisecond timestamp of an event, falling back to when this console saw it. */
+function eventTime(event: TelemetryEvent): number | null {
+  return parseTimestamp(event.ledgerClosedAt) ?? parseTimestamp(event.observedAt);
+}
+
+/** Convert a `PolicyConfig`'s unix-second bounds into millisecond bounds once per replay. */
+function normalizePolicyBounds(policy: PolicyConfig): PolicyBounds {
+  return {
+    windowMs: policy.window_secs > 0n ? policy.window_secs * MS_PER_SEC : 0n,
+    // A zero bound means "no bound on this side".
+    activeFromMs: policy.active_from > 0n ? policy.active_from * MS_PER_SEC : null,
+    activeUntilMs: policy.active_until > 0n ? policy.active_until * MS_PER_SEC : null,
+    perTxCap: policy.per_tx_cap,
+    windowCap: policy.window_cap,
+    paused: policy.paused,
+  };
+}
+
+/** Build the pass-through record for events telemetry cannot judge. */
+function makeUnjudgedEvent(
+  event: TelemetryEvent,
+  time: number | null,
+  amount: bigint | null,
+): SimulatedEvent {
+  return {
+    time,
+    amountStroops: amount,
+    outcome: "unjudged",
+    reason: null,
+    chainReason: event.decision?.reason ?? null,
+    ledger: event.ledger,
+  };
+}
+
+/** Return `true` when `judgedAt` falls outside the policy's half-open `[activeFromMs, activeUntilMs)` window. */
+function isOutsideActiveWindow(judgedAt: number, bounds: PolicyBounds): boolean {
+  return (
+    (bounds.activeFromMs !== null && judgedAt < bounds.activeFromMs) ||
+    (bounds.activeUntilMs !== null && judgedAt >= bounds.activeUntilMs)
+  );
+}
+
+/** Remove entries that have aged out of the rolling window and return the remaining spend. */
+function drainExpiredWindowEntries(
+  window: WindowEntry[],
+  judgedAt: number,
+  windowMs: bigint,
+  currentSpend: bigint,
+): bigint {
+  if (windowMs <= 0n) return currentSpend;
+  const windowStart = judgedAt - Number(windowMs);
+  let spend = currentSpend;
+  for (;;) {
+    const oldest = window[0];
+    if (oldest === undefined || oldest.time > windowStart) break;
+    spend -= oldest.amount;
+    window.shift();
+  }
+  return spend;
+}
+
+/**
+ * Evaluate one judgeable call in the contract's check order:
+ * pause → active window → per-transaction cap → rolling-window cap → approved.
+ */
+function evaluateEvent(
+  amount: bigint,
+  judgedAt: number,
+  windowSpend: bigint,
+  bounds: PolicyBounds,
+): PolicyVerdict {
+  if (bounds.paused) {
+    return { outcome: "rejected", reason: "policy_paused" };
+  }
+  if (isOutsideActiveWindow(judgedAt, bounds)) {
+    return { outcome: "rejected", reason: "policy_not_active" };
+  }
+  if (bounds.perTxCap > 0n && amount > bounds.perTxCap) {
+    return { outcome: "rejected", reason: "per_tx_cap" };
+  }
+  if (bounds.windowCap > 0n && windowSpend + amount > bounds.windowCap) {
+    return { outcome: "throttled", reason: "window_cap_exceeded" };
+  }
+  return { outcome: "approved", reason: null };
+}
+
+/** Tally simulation outcomes and per-tx-cap rejections in a single pass. */
+function countSimulationOutcomes(events: readonly SimulatedEvent[]): SimulationCounts {
+  let approved = 0;
+  let throttled = 0;
+  let rejected = 0;
+  let perTxCapBlocks = 0;
+
+  for (const entry of events) {
+    if (entry.outcome === "approved") approved += 1;
+    else if (entry.outcome === "throttled") throttled += 1;
+    else if (entry.outcome === "rejected") {
+      rejected += 1;
+      if (entry.reason === "per_tx_cap") perTxCapBlocks += 1;
+    }
+  }
+
+  return {
+    judged: approved + throttled + rejected,
+    approved,
+    throttled,
+    rejected,
+    perTxCapBlocks,
+  };
 }
 
 /**
@@ -126,6 +260,14 @@ function isJudgeable(event: TelemetryEvent): boolean {
  * Never talks to the chain and never throws on odd input: events that do not
  * carry a judgeable decision (heartbeats, admin events, auth events without a
  * recorded amount) are passed through as `unjudged`.
+ *
+ * @param events - Historical telemetry events in arrival/ledger order.
+ * @param policy - Candidate on-chain `PolicyConfig` to evaluate against.
+ * @param options - Optional simulation settings (e.g. a deterministic `now` clock in ms).
+ * @returns Aggregate counts, aligned per-event verdicts, rolling spend curve, approval rate, and summary text.
+ * @example
+ * const result = simulatePolicy(events, candidatePolicy, { now: Date.now() });
+ * console.log(result.summary);
  */
 export function simulatePolicy(
   events: readonly TelemetryEvent[],
@@ -133,73 +275,29 @@ export function simulatePolicy(
   options: SimulationOptions = {},
 ): SimulationResult {
   const now = options.now ?? Date.now();
-  const windowMs = policy.window_secs > 0n ? policy.window_secs * MS_PER_SEC : 0n;
-  const perTxCap = policy.per_tx_cap;
-  const windowCap = policy.window_cap;
-
-  // The active window bounds come from the policy; convert the unix-second
-  // bounds to ms once. A zero bound means "no bound on this side".
-  const activeFromMs = policy.active_from > 0n ? policy.active_from * MS_PER_SEC : null;
-  const activeUntilMs = policy.active_until > 0n ? policy.active_until * MS_PER_SEC : null;
+  const bounds = normalizePolicyBounds(policy);
 
   const simulated: SimulatedEvent[] = [];
   const curve: SpendCurvePoint[] = [];
 
   // Sliding window of (time, amount) for judged calls, kept in arrival order —
   // telemetry is appended in ledger order, and equal timestamps accumulate.
-  const window: Array<{ time: number; amount: bigint }> = [];
+  const window: WindowEntry[] = [];
   let windowSpend = 0n;
 
   for (const event of events) {
     const time = eventTime(event);
     const amount = eventAmount(event);
 
-    if (!isJudgeable(event) || amount === null) {
-      simulated.push({
-        time,
-        amountStroops: amount,
-        outcome: "unjudged",
-        reason: null,
-        chainReason: event.decision?.reason ?? null,
-        ledger: event.ledger,
-      });
+    if (event.kind !== "auth_checked" || amount === null) {
+      simulated.push(makeUnjudgedEvent(event, time, amount));
       continue;
     }
 
     const judgedAt = time ?? now;
+    windowSpend = drainExpiredWindowEntries(window, judgedAt, bounds.windowMs, windowSpend);
 
-    // Drain spend that has left the rolling window before evaluating this call.
-    if (windowMs > 0n) {
-      const windowStart = judgedAt - Number(windowMs);
-      for (;;) {
-        const oldest = window[0];
-        if (oldest === undefined || oldest.time > windowStart) break;
-        windowSpend -= oldest.amount;
-        window.shift();
-      }
-    }
-
-    let outcome: SimulationOutcome;
-    let reason: SimulationRejectionReason | SimulationThrottleReason | null = null;
-
-    if (policy.paused) {
-      outcome = "rejected";
-      reason = "policy_paused";
-    } else if (
-      (activeFromMs !== null && judgedAt < activeFromMs) ||
-      (activeUntilMs !== null && judgedAt >= activeUntilMs)
-    ) {
-      outcome = "rejected";
-      reason = "policy_not_active";
-    } else if (perTxCap > 0n && amount > perTxCap) {
-      outcome = "rejected";
-      reason = "per_tx_cap";
-    } else if (windowCap > 0n && windowSpend + amount > windowCap) {
-      outcome = "throttled";
-      reason = "window_cap_exceeded";
-    } else {
-      outcome = "approved";
-    }
+    const { outcome, reason } = evaluateEvent(amount, judgedAt, windowSpend, bounds);
 
     // The rolling window tracks what the policy would have accepted into its
     // own accounting. Throttled calls never landed on chain, so they add no
@@ -211,7 +309,6 @@ export function simulatePolicy(
     }
 
     curve.push({ time: judgedAt, spendStroops: windowSpend });
-
     simulated.push({
       time,
       amountStroops: amount,
@@ -222,14 +319,9 @@ export function simulatePolicy(
     });
   }
 
-  const approved = simulated.filter((entry) => entry.outcome === "approved").length;
-  const throttled = simulated.filter((entry) => entry.outcome === "throttled").length;
-  const rejected = simulated.filter((entry) => entry.outcome === "rejected").length;
-  const judged = approved + throttled + rejected;
-
+  const { judged, approved, throttled, rejected, perTxCapBlocks } =
+    countSimulationOutcomes(simulated);
   const approvalRate = judged > 0 ? Math.round((approved / judged) * 100) : null;
-
-  const perTxCapBlocks = simulated.filter((entry) => entry.reason === "per_tx_cap").length;
   const otherBlocks = rejected - perTxCapBlocks;
   const summary = summarize(approvalRate, judged, perTxCapBlocks, otherBlocks, throttled);
 
