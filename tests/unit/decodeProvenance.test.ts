@@ -318,3 +318,105 @@ test("the SDK still exposes no runtime version, which is why the literal is need
     "a runtime version would make the literal rot silently instead of loudly",
   );
 });
+
+// ── Additional edge cases and boundaries ───────────────────────────────────
+
+test("a blocked decision with a valid contract reason marks decision.reason as decoded", () => {
+  const list = provenanceForEvent(
+    event({
+      source: "diagnostic",
+      ledger: null,
+      ledgerClosedAt: null,
+      transactionHash: null,
+      raw: DIAGNOSTIC_XDR,
+      decision: { result: "blocked", reason: "per_tx_cap_exceeded", source: "diagnostic" },
+    }),
+  );
+  const entry = list.find((item) => item.field === "decision.reason");
+  assert.deepEqual(entry, {
+    field: "decision.reason",
+    origin: "decoded",
+    source: `${EVENT_DECODER.name} ${EVENT_DECODER.version}`,
+  });
+});
+
+test("all decoder placeholder forms are classified as unknown across topic, contractId, and reason", () => {
+  for (const placeholder of [
+    "?",
+    "unknown contract",
+    "Unrecognised guard reason: foo",
+    "unknown_reason_7",
+  ]) {
+    const topicList = provenanceForEvent(event({ topic: placeholder, raw: LEDGER_XDR }));
+    assert.equal(originOf(topicList, "topic"), "unknown", `topic ${placeholder}`);
+
+    const contractList = provenanceForEvent(event({ contractId: placeholder, raw: LEDGER_XDR }));
+    assert.equal(originOf(contractList, "contractId"), "unknown", `contractId ${placeholder}`);
+  }
+
+  const reasonPlaceholder = provenanceForEvent(
+    event({
+      raw: DIAGNOSTIC_XDR,
+      decision: {
+        result: "blocked",
+        reason: "Unrecognised guard reason: custom" as GuardReason,
+        source: "diagnostic",
+      },
+    }),
+  );
+  assert.equal(originOf(reasonPlaceholder, "decision.reason"), "unknown");
+});
+
+test("missing ledger metadata gives distinct detail copy for ledger versus diagnostic sources", () => {
+  const ledgerMissing = provenanceForEvent(
+    event({
+      source: "ledger",
+      ledger: null,
+      ledgerClosedAt: null,
+      transactionHash: null,
+      raw: LEDGER_XDR,
+    }),
+  );
+  assert.match(detailOf(ledgerMissing, "ledger") ?? "", /RPC page/);
+  assert.match(detailOf(ledgerMissing, "ledgerClosedAt") ?? "", /RPC page/);
+  assert.match(detailOf(ledgerMissing, "transactionHash") ?? "", /RPC page/);
+
+  const diagMissing = provenanceForEvent(
+    event({
+      source: "diagnostic",
+      ledger: null,
+      ledgerClosedAt: null,
+      transactionHash: null,
+      raw: DIAGNOSTIC_XDR,
+    }),
+  );
+  assert.match(detailOf(diagMissing, "ledger") ?? "", /never broadcast/);
+  assert.match(detailOf(diagMissing, "ledgerClosedAt") ?? "", /refused simulation/);
+  assert.match(detailOf(diagMissing, "transactionHash") ?? "", /rolled back/);
+});
+
+test("missing observedAt and null raw are reported as unknown without throwing", () => {
+  const row = event({ raw: null });
+  const withoutStamp = { ...row, observedAt: undefined as unknown as string };
+  const list = provenanceForEvent(withoutStamp);
+  assert.equal(originOf(list, "observedAt"), "unknown");
+  assert.match(detailOf(list, "observedAt") ?? "", /did not stamp/);
+  assert.equal(originOf(list, "raw"), "unknown");
+});
+
+test("summarizeProvenance and describeUnknownFields handle empty lists and omitted details", () => {
+  assert.equal(
+    summarizeProvenance([]),
+    `decoded by ${EVENT_DECODER.name} ${EVENT_DECODER.version} · 0 raw · 0 decoded · 0 unknown`,
+  );
+  assert.equal(describeUnknownFields([]), "no unknown fields on this row");
+  assert.equal(
+    describeUnknownFields([{ field: "ledger", origin: "unknown", source: "unknown" }]),
+    "unknown: ledger (no value)",
+  );
+});
+
+test("provenanceForEvent is deterministic for the same event", () => {
+  const row = event({ raw: LEDGER_XDR });
+  assert.deepEqual(provenanceForEvent(row), provenanceForEvent(row));
+});

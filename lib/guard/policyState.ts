@@ -36,8 +36,39 @@ export const NO_POLICY_CONSEQUENCE =
   "Guard active, but no policy installed — ALL transactions are blocked until you configure one " +
   "(default-deny). The contract answers `check()` with `no_policy` and refuses every call.";
 
-/** Derive the policy state from a live `status()` read, or from its absence. */
+/**
+ * Type guard checking whether a `status()` read succeeded and produced a value.
+ *
+ * Keeps the "no default-on-failure" check explicit so absent or failed reads
+ * always resolve to `"unknown"` rather than being misread as `"default-deny"`.
+ *
+ * @param status - The live `status()` read result, or `null`/`undefined` when unread.
+ * @returns `true` when `status` is present and succeeded (`status.ok === true`).
+ */
+function isReadableStatus(
+  status: ReadResult<GuardStatus> | null | undefined,
+): status is Extract<ReadResult<GuardStatus>, { ok: true }> {
+  return status != null && status.ok;
+}
+
+/**
+ * Derive the current {@link PolicyState} from a live `status()` read, or from its absence.
+ *
+ * Returns `"unknown"` when the read has not completed or failed, `"installed"`
+ * when a policy is active on chain, and `"default-deny"` only when the contract
+ * explicitly confirms no policy is stored (`has_policy === false`).
+ *
+ * @param status - The live `ReadResult<GuardStatus>` from the snapshot, or `null`/`undefined` when unread.
+ * @returns The derived {@link PolicyState}: `"unknown"`, `"installed"`, or `"default-deny"`.
+ * @example
+ * const state = policyStateFrom(snapshot?.status);
+ * if (state === "default-deny") {
+ *   // Surface NO_POLICY_CONSEQUENCE to the operator.
+ * }
+ */
 export function policyStateFrom(status: ReadResult<GuardStatus> | null | undefined): PolicyState {
-  if (!status || !status.ok) return "unknown";
+  if (!isReadableStatus(status)) {
+    return "unknown";
+  }
   return status.value.has_policy ? "installed" : "default-deny";
 }
