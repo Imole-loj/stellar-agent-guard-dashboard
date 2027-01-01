@@ -49,6 +49,7 @@ export const POLICY_RULE_IDS = [
   "DuplicateAssetCap",
 ] as const;
 
+/** Union of all known SPEC §8.1 `PolicyRuleId` variant names. */
 export type PolicyRuleId = (typeof POLICY_RULE_IDS)[number];
 
 /** Where in the policy editor a rule applies, and why the guard would reject it. */
@@ -142,14 +143,24 @@ export const POLICY_RULE_GUIDANCE: Record<PolicyRuleId, PolicyRuleGuidance> = {
   },
 };
 
+/** Return `true` when `rule` matches one of the known SPEC §8.1 rule identifiers. */
+function isKnownPolicyRule(rule: string): rule is PolicyRuleId {
+  return (POLICY_RULE_IDS as readonly string[]).includes(rule);
+}
+
 /**
  * Guidance for any rule id, including one from a contract build newer than this
  * dashboard. The id is surfaced verbatim so an unknown rule is still actionable
  * (and still blocks) instead of being mistaken for a valid policy.
+ *
+ * @param rule - The `PolicyRuleId` string reported by `validate_policy`.
+ * @returns Field-targeted guidance describing which input failed and why.
+ * @example
+ * const guidance = describePolicyRule("WindowRequiresWidth");
+ * console.log(guidance.field, guidance.message);
  */
 export function describePolicyRule(rule: string): PolicyRuleGuidance {
-  const known = POLICY_RULE_IDS.find((id) => id === rule);
-  if (known !== undefined) return POLICY_RULE_GUIDANCE[known];
+  if (isKnownPolicyRule(rule)) return POLICY_RULE_GUIDANCE[rule];
   return {
     field: "The policy",
     message: `the guard rejected this policy under rule "${rule}" (SPEC §8)`,
@@ -159,25 +170,40 @@ export function describePolicyRule(rule: string): PolicyRuleGuidance {
 /** What `validate_policy` answered for the candidate config. */
 export type ValidationOutcome = { kind: "valid" } | { kind: "invalid"; rule: string };
 
-/** Variant names ride in `ScVal::Symbol` (or a stringly-typed RPC surface). */
-function variantName(sc: xdr.ScVal): string | null {
+/** Extract a variant name from `ScVal::Symbol` (or a stringly-typed RPC surface). */
+function readVariantName(sc: xdr.ScVal): string | null {
   if (sc.type === "scvSymbol" || sc.type === "scvString") return sc.value;
   return null;
 }
 
 /**
- * A unit-variant payload — `PolicyRuleId` is itself a unit-only enum, so it
- * arrives as `Vec([Symbol(rule)])`, while a stringly-typed surface may hand
- * back the bare name. Both decode to the rule id.
+ * Decode a unit-variant rule payload — `PolicyRuleId` arrives as
+ * `Vec([Symbol(rule)])`, while a stringly-typed surface may hand back the bare
+ * name. Both decode to the rule id.
  */
-function unwrapSingle(sc: xdr.ScVal): string | null {
-  const direct = variantName(sc);
+function unwrapRuleId(sc: xdr.ScVal): string | null {
+  const direct = readVariantName(sc);
   if (direct !== null) return direct;
   if (sc.type === "scvVec") {
     const items = sc.vec ?? [];
-    if (items.length === 1) return variantName(items[0]!);
+    if (items.length === 1) return readVariantName(items[0]!);
   }
   return null;
+}
+
+/** Decode the rule payload of an `Invalid(rule)` outcome, throwing if missing. */
+function decodeInvalidOutcome(payload: xdr.ScVal): ValidationOutcome {
+  const rule = unwrapRuleId(payload);
+  if (rule !== null) return { kind: "invalid", rule };
+  throw new Error("validate_policy returned Invalid without a rule id");
+}
+
+/** Decode a SEP-0048 `ScVal::Vec` enum payload into a {@link ValidationOutcome}. */
+function decodeVecOutcome(items: readonly xdr.ScVal[]): ValidationOutcome {
+  const head = items.length > 0 ? readVariantName(items[0]!) : null;
+  if (head === "Valid" && items.length === 1) return { kind: "valid" };
+  if (head === "Invalid" && items.length === 2) return decodeInvalidOutcome(items[1]!);
+  throw new Error("unexpected validate_policy payload shape");
 }
 
 /**
@@ -187,21 +213,19 @@ function unwrapSingle(sc: xdr.ScVal): string | null {
  *
  * Anything else throws, which `readContract` turns into a failed read rather
  * than a value: an undecodable payload must never read as `Valid`.
+ *
+ * @param retval - Raw `xdr.ScVal` returned by calling `validate_policy`.
+ * @returns The decoded {@link ValidationOutcome} (`valid` or `invalid` with rule id).
+ * @throws Error when the payload does not match a known `ValidationOutcome` shape.
+ * @example
+ * const outcome = decodeValidationOutcome(scVal);
+ * if (outcome.kind === "invalid") console.log(outcome.rule);
  */
 export function decodeValidationOutcome(retval: xdr.ScVal): ValidationOutcome {
   if (retval.type === "scvVec") {
-    const items = retval.vec ?? [];
-    const head = items.length > 0 ? variantName(items[0]!) : null;
-    if (head === "Valid" && items.length === 1) return { kind: "valid" };
-    if (head === "Invalid" && items.length === 2) {
-      const rule = unwrapSingle(items[1]!);
-      if (rule !== null) return { kind: "invalid", rule };
-      throw new Error("validate_policy returned Invalid without a rule id");
-    }
-    throw new Error("unexpected validate_policy payload shape");
+    return decodeVecOutcome(retval.vec ?? []);
   }
-  const bare = variantName(retval);
-  if (bare === "Valid") return { kind: "valid" };
+  if (readVariantName(retval) === "Valid") return { kind: "valid" };
   throw new Error(`unexpected validate_policy payload: ${retval.type}`);
 }
 
@@ -212,6 +236,7 @@ export function decodeValidationOutcome(retval: xdr.ScVal): ValidationOutcome {
  */
 export type PreflightRead = { ok: true; value: ValidationOutcome } | { ok: false; error: string };
 
+/** Form-level action derived from a {@link PreflightRead}. */
 export type PreflightDecision =
   { kind: "allow" } | { kind: "block"; rule: string; field: string; message: string };
 
@@ -223,10 +248,15 @@ export type PreflightDecision =
  * - A failed read (older contract without `validate_policy`, RPC down,
  *   undecodable payload) allows: the read is additive, and `set_policy`'s own
  *   on-chain `invalid_config` rejection is unchanged for exactly these clients.
+ *
+ * @param read - Result of the `validate_policy` preflight read.
+ * @returns Either `{ kind: "allow" }` or `{ kind: "block", rule, field, message }`.
+ * @example
+ * const decision = preflightDecision(read);
+ * if (decision.kind === "block") showFieldError(decision.field, decision.message);
  */
 export function preflightDecision(read: PreflightRead): PreflightDecision {
-  if (!read.ok) return { kind: "allow" };
-  if (read.value.kind === "valid") return { kind: "allow" };
+  if (!read.ok || read.value.kind === "valid") return { kind: "allow" };
   const guidance = describePolicyRule(read.value.rule);
   return { kind: "block", rule: read.value.rule, ...guidance };
 }

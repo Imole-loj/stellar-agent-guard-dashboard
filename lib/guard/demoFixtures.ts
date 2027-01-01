@@ -260,7 +260,11 @@ export function syntheticDemoEvent(sequence: number, now: number = Date.now()): 
         transactionHash: null,
         decision: {
           result: "blocked",
-          reason: DEMO_BLOCKED_REASONS[sequence % DEMO_BLOCKED_REASONS.length]!,
+          reason:
+            DEMO_BLOCKED_REASONS[
+              ((sequence % DEMO_BLOCKED_REASONS.length) + DEMO_BLOCKED_REASONS.length) %
+                DEMO_BLOCKED_REASONS.length
+            ]!,
           source: "diagnostic",
         },
         data: {},
